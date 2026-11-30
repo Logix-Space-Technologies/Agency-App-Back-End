@@ -744,7 +744,7 @@ exports.getDues = async (req, res) => {
     const routeIds = await assignedRouteIds(req.staff.user_id);
     if (!routeIds.length) return res.json({ total: 0, shops: [] });
     const [shops] = await pool.query(
-      `SELECT s.shop_id, s.shop_name, s.phone, r.route_name FROM app_shops s JOIN app_routes r ON r.route_id = s.route_id
+      `SELECT s.shop_id, s.shop_name, s.phone, s.route_id, r.route_name FROM app_shops s JOIN app_routes r ON r.route_id = s.route_id
        WHERE s.isActive = 1 AND s.route_id IN (?)`,
       [routeIds]
     );

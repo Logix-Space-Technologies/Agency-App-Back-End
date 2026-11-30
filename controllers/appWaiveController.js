@@ -237,6 +237,7 @@ exports.myCredits = async (req, res) => {
     }));
     res.json({
       total: shortTotal,
+      balance: money(due.gross - due.excess), // below zero: paid more than was due
       short: { total: shortTotal, gross: due.gross, excess: due.excess, items: items.map((s) => ({ kind: s.kind, label: s.label, settlement_id: s.settlement_id, invoice_no: s.invoice_no || null, date: s.date, amount: s.amount, waived: s.waived, owed: s.owed })) },
       waived: { total: money(waivedHistory.reduce((t, h) => t + h.amount, 0)), items: waivedHistory },
     });
