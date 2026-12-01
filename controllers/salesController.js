@@ -1077,7 +1077,10 @@ GROUP BY
       info.TotalPaid = Number(info.TotalPaid || 0) + r.AmountPaid;
       info.Credit = Number(info.Credit || 0) + r.credit;
     }
-    for (const k of ["TotalAmount", "TotalPaid", "Credit"]) {
+    // Credit = what is unpaid on some days and bills, less what was paid extra on others (same rows as the list).
+    info.Unpaid = all.reduce((t, r) => t + Math.max(0, Number(r.credit) || 0), 0);
+    info.PaidExtra = all.reduce((t, r) => t + Math.max(0, -(Number(r.credit) || 0)), 0);
+    for (const k of ["TotalAmount", "TotalPaid", "Credit", "Unpaid", "PaidExtra"]) {
       const v = Math.round(Number(info[k] || 0) * 100) / 100;
       info[k] = v === 0 ? 0 : v; // never "-0.00"
     }
