@@ -684,9 +684,9 @@ exports.fetchCreditCustomers = async (req, res) => {
   }
 };
 
-// One credit line per settled mobile-app day: what the salesperson still owes the office - the shortage in what was
-// handed over, less what was paid afterwards from View Credit (kept in the settlement record) and what was waived off.
-// What shops have not paid is not the salesperson's credit; it is only shown beside it.
+// One credit line per settled mobile-app day: the shortage in what was handed over, less what was paid afterwards from
+// View Credit (kept in the settlement record) and what was waived off. What shops have not paid is part of the
+// salesperson's total too, but listed shop by shop (all bills, settled or not), not on the day's line.
 const appDayCreditRows = async (staffId, startDate, endDate) => {
   const { officeCreditOfDay } = require("../utils/appWaive");
   const waivedDay = await require("../utils/appWaive").waivedShortByDay(pool);
@@ -757,8 +757,7 @@ const appDayCreditAll = async () => {
               JSON_EXTRACT(d.details, '$.undone') AS undone,
               JSON_EXTRACT(d.details, '$.handover.net_payable') AS net_payable,
               JSON_EXTRACT(d.details, '$.handover.received.total') AS received,
-              JSON_EXTRACT(d.details, '$.credit_payments[*].total') AS later,
-              JSON_EXTRACT(d.details, '$.invoices[*].credit') AS shop_given
+              JSON_EXTRACT(d.details, '$.credit_payments[*].total') AS later
        FROM app_day_settlements d LEFT JOIN users u ON u.user_id = d.staff_id
        WHERE d.invoice_count > 0 AND d.details IS NOT NULL`
     );
@@ -768,7 +767,7 @@ const appDayCreditAll = async () => {
       const net = asValue(d.net_payable), received = asValue(d.received);
       if (asValue(d.undone) || net === null || received === null) continue;
       const credit = officeCredit({
-        net, received, later: sum(asValue(d.later)), shopGiven: sum(asValue(d.shop_given)), waived: waivedDay[d.settlement_id] || 0,
+        net, received, later: sum(asValue(d.later)), waived: waivedDay[d.settlement_id] || 0,
       });
       if (Math.abs(credit) < 0.01) continue;
       out.push({ staff_id: d.staff_id, name: d.staff_name, date: d.settle_date, credit, app: true, shortage: credit });
@@ -781,9 +780,9 @@ const appDayCreditAll = async () => {
   }
 };
 
-// Every salesperson's credit, highest dues first: unpaid marketing bills plus the open shortage of mobile-app days
-// (the same two sources as View Credit for one salesperson). Those at zero and those below zero (paid extra) are listed
-// too; the totals and the cards of today, this week, this month and this year count only those who owe.
+// Every salesperson's credit, highest dues first: unpaid marketing bills, the open shortage of mobile-app days, what
+// shops still owe on their app bills and what they collected but no day settlement has counted yet (the same sources as
+// View Credit for one salesperson). Those at zero and those below zero (paid extra) are listed too; the totals and the cards of today, this week, this month and this year count only those who owe.
 // `q` matches the name; the date range narrows the list and the outstanding total.
 exports.fetchCreditStaff = async (req, res) => {
   try {
@@ -807,7 +806,14 @@ exports.fetchCreditStaff = async (req, res) => {
        WHERE fs.isActive = 1 AND ABS(${CREDIT}) > 0.004`
     );
     const appDays = await appDayCreditAll();
-    const matching = [...marketing, ...appDays]
+    const shopBills = await require("../utils/appDues").openCreditInvoices(pool, {});
+    const inHand = await require("../utils/appCredit").uncountedCollections(pool);
+    const ids = [...new Set([...shopBills, ...inHand].map((r) => r.staff_id))];
+    const [people] = ids.length ? await pool.query("SELECT user_id, name FROM users WHERE user_id IN (?)", [ids]) : [[]];
+    const nameOf = new Map(people.map((u) => [u.user_id, u.name]));
+    const shopRows = shopBills.map((r) => ({ staff_id: r.staff_id, name: nameOf.get(r.staff_id), date: r.ymd, credit: r.owed, shop: true }));
+    const handRows = inHand.map((r) => ({ staff_id: r.staff_id, name: nameOf.get(r.staff_id), date: r.date, credit: r.amount, hand: true }));
+    const matching = [...marketing, ...appDays, ...shopRows.filter((r) => r.name), ...handRows.filter((r) => r.name)]
       .map((r) => ({ ...r, credit: Number(r.credit) }))
       .filter((r) => Math.abs(r.credit) > 0.004 && (!q || String(r.name || "").toLowerCase().includes(q)));
 
@@ -831,10 +837,12 @@ exports.fetchCreditStaff = async (req, res) => {
 
     const byStaff = new Map();
     for (const r of inRange) {
-      if (!byStaff.has(r.staff_id)) byStaff.set(r.staff_id, { staff_id: r.staff_id, name: r.name, bills: 0, due: 0, oldest: r.date, latest: r.date, app_days: 0, app_short: 0 });
+      if (!byStaff.has(r.staff_id)) byStaff.set(r.staff_id, { staff_id: r.staff_id, name: r.name, bills: 0, due: 0, oldest: r.date, latest: r.date, app_days: 0, app_short: 0, shop_credit: 0, in_hand: 0 });
       const s = byStaff.get(r.staff_id);
       s.bills += 1; s.due += r.credit;
       if (r.app) { s.app_days += 1; s.app_short += r.shortage || 0; }
+      if (r.shop) s.shop_credit += r.credit;
+      if (r.hand) s.in_hand += r.credit;
       if (r.date < s.oldest) s.oldest = r.date;
       if (r.date > s.latest) s.latest = r.date;
     }
@@ -844,11 +852,11 @@ exports.fetchCreditStaff = async (req, res) => {
       const [users] = await pool.query("SELECT user_id, name FROM users WHERE user_id IN (?)", [cleared]);
       for (const u of users) {
         if (q && !String(u.name || "").toLowerCase().includes(q)) continue;
-        byStaff.set(u.user_id, { staff_id: u.user_id, name: u.name, bills: 0, due: 0, oldest: null, latest: null, app_days: 0, app_short: 0 });
+        byStaff.set(u.user_id, { staff_id: u.user_id, name: u.name, bills: 0, due: 0, oldest: null, latest: null, app_days: 0, app_short: 0, shop_credit: 0, in_hand: 0 });
       }
     }
     const list = [...byStaff.values()]
-      .map((s) => ({ ...s, due: money(s.due), app_short: money(s.app_short) }))
+      .map((s) => ({ ...s, due: money(s.due), app_short: money(s.app_short), shop_credit: money(s.shop_credit), in_hand: money(s.in_hand) }))
       .sort((a, b) => (asc ? a.due - b.due : b.due - a.due) || String(a.name).localeCompare(String(b.name)));
 
     const owingList = list.filter((s) => s.due > 0.004);
@@ -1084,23 +1092,30 @@ GROUP BY
       const v = Math.round(Number(info[k] || 0) * 100) / 100;
       info[k] = v === 0 ? 0 : v; // never "-0.00"
     }
+    // The money of the shops they billed is theirs to collect and hand over: it is added to the total, shop by shop,
+    // with what they collected that no settlement has counted yet. A date filter goes by bill date and payment date.
+    const inRange = (day) => !(startDate && endDate) || (day >= startDate && day <= endDate);
+    const shop = await require("./appWaiveController").shopCredit(pool, Number(marketing_staff_id), inRange);
+    info.Shops = shop.shops.map(({ staff_id, ...s }) => s);
+    info.ShopCredit = shop.total;
+    info.InHandItems = (await require("../utils/appCredit").uncountedCollections(pool, Number(marketing_staff_id))).filter((p) => inRange(p.date));
+    info.InHand = Math.round(info.InHandItems.reduce((t, p) => t + p.amount, 0) * 100) / 100;
+    info.TotalCredit = Math.round((info.Credit + info.ShopCredit + info.InHand) * 100) / 100 || 0;
     // Everything waived off for the period, also on days and bills that are cleared and no longer listed.
     info.TotalWaived = 0;
-    info.ShopCredit = 0;
     try {
       const range = startDate && endDate ? [startDate, endDate] : null;
       const [[w]] = await pool.query(
         `SELECT COALESCE(SUM(w.amount), 0) AS amt FROM app_waive_offs w
          LEFT JOIN app_day_settlements d ON d.settlement_id = w.settlement_id
          LEFT JOIN final_sale f ON w.settlement_id IS NULL AND f.sale_tracking_Id = w.tracking COLLATE utf8mb4_general_ci AND f.isActive = 1
-         WHERE w.staff_id = ? AND w.reversed = 0 AND w.kind <> 'shop_dues'
-           ${range ? "AND COALESCE(d.settle_date, f.DateofTransaction) BETWEEN ? AND ?" : ""}`,
+         LEFT JOIN app_invoices i ON i.app_invoice_id = w.invoice_id
+         WHERE w.staff_id = ? AND w.reversed = 0
+           ${range ? "AND COALESCE(d.settle_date, i.invoice_date, f.DateofTransaction) BETWEEN ? AND ?" : ""}`,
         [marketing_staff_id, ...(range || [])]
       );
       info.TotalWaived = Number(w.amt);
-      // For information beside the credit: what shops still owe on this salesperson's bills (all dates).
-      info.ShopCredit = (await require("./appWaiveController").shopCredit(pool, Number(marketing_staff_id))).total;
-    } catch (e) { console.warn("view credit waive/shop figures:", e.message); }
+    } catch (e) { console.warn("view credit waived figure:", e.message); }
     // The summary is shown even when nothing is owed any more, so a cleared credit reads as zero.
     const creditInfoAll = [info];
     const totalRecordsAll = totalRecords + appRows.length;
