@@ -1,6 +1,5 @@
 const pool = require("../config/db");
 const { openCreditInvoices } = require("../utils/appDues");
-const { uncountedCollections } = require("../utils/appCredit");
 const { ensureWaiveTable, waivedShortByDay, officeCreditOfDay, creditStaffIds } = require("../utils/appWaive");
 const { logUserActivity } = require("../utils/logUserActivity");
 const { getISTTimestamp } = require("../utils/dateUtils");
@@ -231,14 +230,12 @@ const historyRows = async (db, { staffId = null, kind = null, from = null, to = 
 exports.myCredits = async (req, res) => {
   try {
     const staffId = req.staff.user_id;
-    const [due, shop, hand, history] = await Promise.all([
-      officeDue(pool, staffId), shopCredit(pool, staffId), uncountedCollections(pool, staffId), historyRows(pool, { staffId, limit: 60 }),
+    const [due, shop, history] = await Promise.all([
+      officeDue(pool, staffId), shopCredit(pool, staffId), historyRows(pool, { staffId, limit: 60 }),
     ]);
     const items = due.items;
-    const inHand = money(hand.reduce((t, p) => t + p.amount, 0));
-    // The salesperson's whole credit: short and bills (less paid extra), money still with the shops they billed, and
-    // money collected from shops that no day settlement has counted yet.
-    const balance = money(due.gross - due.excess + shop.total + inHand);
+    // The salesperson's whole credit: short and bills (less paid extra) and the money still with the shops they billed.
+    const balance = money(due.gross - due.excess + shop.total);
     const waivedHistory = history.filter((h) => !h.reversed).map((h) => ({
       batch_id: h.batch_id, label: h.label, shop_name: h.shop_name, amount: h.amount, reason: h.reason, created_at: h.created_at, created_by: h.created_by,
     }));
@@ -247,7 +244,6 @@ exports.myCredits = async (req, res) => {
       balance, // below zero: paid more than was due
       short: { total: due.net, gross: due.gross, excess: due.excess, items: items.map((s) => ({ kind: s.kind, label: s.label, settlement_id: s.settlement_id, invoice_no: s.invoice_no || null, date: s.date, amount: s.amount, waived: s.waived, owed: s.owed })) },
       shop: { total: shop.total, shops: shop.shops.map((s) => ({ shop_id: s.shop_id, shop_name: s.shop_name, route_name: s.route_name, owed: s.owed, bills: s.invoices, oldest: s.oldest })) },
-      in_hand: { total: inHand, items: hand.map((p) => ({ shop_name: p.shop_name, date: p.date, amount: p.amount })) },
       waived: { total: money(waivedHistory.reduce((t, h) => t + h.amount, 0)), items: waivedHistory },
     });
   } catch (error) {
@@ -261,14 +257,13 @@ exports.myCredits = async (req, res) => {
 // Every salesperson with credit records: owing, cleared (zero) or paid extra (below zero).
 exports.overview = async (req, res) => {
   try {
-    const [shop, short, extra, hand] = await Promise.all([shopCredit(pool, null), shortages(pool, null), extraPaid(pool, null), uncountedCollections(pool)]);
+    const [shop, short, extra] = await Promise.all([shopCredit(pool, null), shortages(pool, null), extraPaid(pool, null)]);
     const rows = new Map();
     const row = (id) => {
-      if (!rows.has(id)) rows.set(id, { staff_id: id, shop_credit: 0, in_hand: 0, cash_short: 0, stock_charged: 0, marketing_credit: 0 });
+      if (!rows.has(id)) rows.set(id, { staff_id: id, shop_credit: 0, cash_short: 0, stock_charged: 0, marketing_credit: 0 });
       return rows.get(id);
     };
     for (const r of shop.open) row(r.staff_id).shop_credit = money(row(r.staff_id).shop_credit + Number(r.owed));
-    for (const p of hand) row(p.staff_id).in_hand = money(row(p.staff_id).in_hand + p.amount);
     for (const s of short) if (s.owed > 0.004) row(s.staff_id)[s.kind] = money(row(s.staff_id)[s.kind] + s.owed);
     for (const id of await creditStaffIds(pool)) row(id);
     const names = await staffNames(pool, [...rows.keys()]);
@@ -276,14 +271,14 @@ exports.overview = async (req, res) => {
       .map((r) => {
         const excess = extra[r.staff_id] || 0;
         const pending = money(r.cash_short + r.stock_charged + r.marketing_credit - excess); // below zero: paid extra
-        return { ...r, name: names[r.staff_id] || `Staff ${r.staff_id}`, excess, pending, total: money(r.shop_credit + r.in_hand + pending) };
+        return { ...r, name: names[r.staff_id] || `Staff ${r.staff_id}`, excess, pending, total: money(r.shop_credit + pending) };
       })
       .sort((a, b) => b.total - a.total || b.pending - a.pending);
     const [[{ n }]] = await pool.query("SELECT COUNT(DISTINCT batch_id) AS n FROM app_waive_offs WHERE reversed = 0");
     res.json({
       staff,
       totals: {
-        shop_credit: money(staff.reduce((t, r) => t + r.shop_credit, 0)), in_hand: money(staff.reduce((t, r) => t + r.in_hand, 0)), cash_short: money(staff.reduce((t, r) => t + r.cash_short, 0)),
+        shop_credit: money(staff.reduce((t, r) => t + r.shop_credit, 0)), cash_short: money(staff.reduce((t, r) => t + r.cash_short, 0)),
         stock_charged: money(staff.reduce((t, r) => t + r.stock_charged, 0)), marketing_credit: money(staff.reduce((t, r) => t + r.marketing_credit, 0)), pending: money(staff.reduce((t, r) => t + Math.max(0, r.pending), 0)), total: money(staff.reduce((t, r) => t + Math.max(0, r.total), 0)),
       },
       waive_offs: Number(n),
@@ -298,15 +293,12 @@ exports.staffCredits = async (req, res) => {
   try {
     const staffId = Number(req.body.staff_id);
     if (!staffId) return res.status(400).json({ message: "Choose a salesperson" });
-    const [shop, due, history, names, hand] = await Promise.all([
+    const [shop, due, history, names] = await Promise.all([
       shopCredit(pool, staffId), officeDue(pool, staffId), historyRows(pool, { staffId, limit: 100 }), staffNames(pool, [staffId]),
-      uncountedCollections(pool, staffId),
     ]);
-    const inHand = money(hand.reduce((t, p) => t + p.amount, 0));
     res.json({
       staff: { staff_id: staffId, name: names[staffId] || `Staff ${staffId}` },
-      total: money(due.gross - due.excess + shop.total + inHand), // the whole credit; below zero: paid extra
-      in_hand: { total: inHand, items: hand },
+      total: money(due.gross - due.excess + shop.total), // the whole credit; below zero: paid extra
       shop_credit: { total: shop.total, shops: shop.shops.map(({ staff_id, ...s }) => s) },
       short: { total: due.net, balance: money(due.gross - due.excess), gross: due.gross, excess: due.excess, items: due.items },
       history,

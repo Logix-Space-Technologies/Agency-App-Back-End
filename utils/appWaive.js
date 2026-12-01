@@ -75,7 +75,7 @@ const waivedShortByDay = async (db) => {
 // The money side of one app day: what had to be handed over, less everything the office got for it (at settlement,
 // later with View Credit's Pay Now, or by waive-off). Positive: short. Negative: handed over or paid more than due.
 // What shops still owe on the day's bills is not in this; it is added to the salesperson's total on its own
-// (utils/appCredit.js), so money paid for a shop's bill counts here as soon as it is paid.
+// (appWaiveController shopCredit), so money paid for a shop's bill counts here as soon as it is paid.
 //   net, received - what had to be handed over at settlement, and what was
 const officeCredit = ({ net, received, later = 0, waived = 0 }) =>
   Math.round((Number(net) - Number(received) - Number(later) - Number(waived)) * 100) / 100;
