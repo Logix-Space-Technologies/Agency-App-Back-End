@@ -15,11 +15,36 @@ const COLLECTED_JOIN = `LEFT JOIN (
     ) cx GROUP BY invoice_id
   ) c ON c.invoice_id = i.app_invoice_id`;
 
+// A booked bill can also be paid straight in the office (View Credit Customers), which only the books know. So a settled
+// bill never owes more than the books say it does; a bill deleted from the books owes nothing.
+// rows: { status, final_sale_tracking_id, [key] }.
+const capByBooks = async (db, rows, key) => {
+  const settled = (r) => r.status === "settled" && r.final_sale_tracking_id;
+  const tracking = [...new Set(rows.filter(settled).map((r) => r.final_sale_tracking_id))];
+  const books = new Map();
+  for (let k = 0; k < tracking.length; k += 1000) {
+    const [found] = await db.query(
+      "SELECT sale_tracking_Id, TotalAmount, AmountPaid, isActive FROM final_sale WHERE sale_tracking_Id IN (?)",
+      [tracking.slice(k, k + 1000)]
+    );
+    for (const f of found) {
+      books.set(String(f.sale_tracking_Id), Number(f.isActive) === 1 ? money(Number(f.TotalAmount) - Number(f.AmountPaid)) : 0);
+    }
+  }
+  const out = [];
+  for (const r of rows) {
+    const left = settled(r) ? books.get(String(r.final_sale_tracking_id)) : undefined;
+    const owed = left === undefined ? money(r[key]) : money(Math.max(0, Math.min(Number(r[key]), left)));
+    if (owed > 0.004) out.push({ ...r, [key]: owed });
+  }
+  return out;
+};
+
 // Unpaid invoices of one shop, oldest first. Rejected and office-deleted invoices carry no dues.
 const outstandingInvoices = async (db, shopId, excludeInvoiceId = 0) => {
   const [rows] = await db.query(
     `SELECT i.app_invoice_id, i.invoice_no, DATE_FORMAT(i.invoice_date, '%Y-%m-%d') AS invoice_date,
-            i.total_amount, i.credit_amount, i.status, COALESCE(c.collected, 0) AS collected,
+            i.total_amount, i.credit_amount, i.status, i.final_sale_tracking_id, COALESCE(c.collected, 0) AS collected,
             ${OUTSTANDING_SQL} AS outstanding
      FROM app_invoices i ${COLLECTED_JOIN}
      WHERE i.shop_id = ? AND i.app_invoice_id <> ? AND i.status <> 'rejected' AND NOT ${deletedByAdmin("i")}
@@ -27,23 +52,18 @@ const outstandingInvoices = async (db, shopId, excludeInvoiceId = 0) => {
      ORDER BY i.invoice_date, i.app_invoice_id`,
     [shopId, excludeInvoiceId]
   );
-  return rows.map((r) => ({ ...r, outstanding: money(r.outstanding), collected: money(r.collected) }));
+  return (await capByBooks(db, rows, "outstanding")).map(({ final_sale_tracking_id, ...r }) => ({ ...r, collected: money(r.collected) }));
 };
 
 // Total dues for many shops at once: { shop_id: { dues, invoices, oldest } }.
 const duesByShop = async (db, shopIds) => {
-  if (!shopIds.length) return {};
-  const [rows] = await db.query(
-    `SELECT i.shop_id, SUM(${OUTSTANDING_SQL}) AS dues, COUNT(*) AS invoices,
-            DATE_FORMAT(MIN(i.invoice_date), '%Y-%m-%d') AS oldest
-     FROM app_invoices i ${COLLECTED_JOIN}
-     WHERE i.shop_id IN (?) AND i.status <> 'rejected' AND NOT ${deletedByAdmin("i")}
-       AND ${OUTSTANDING_SQL} > 0.004
-     GROUP BY i.shop_id`,
-    [shopIds]
-  );
   const map = {};
-  for (const r of rows) map[r.shop_id] = { dues: money(r.dues), invoices: r.invoices, oldest: r.oldest };
+  for (const r of await openCreditInvoices(db, { shopIds })) {
+    const e = map[r.shop_id] || (map[r.shop_id] = { dues: 0, invoices: 0, oldest: r.ymd });
+    e.dues = money(e.dues + r.owed);
+    e.invoices += 1;
+    if (r.ymd < e.oldest) e.oldest = r.ymd;
+  }
   return map;
 };
 
@@ -65,13 +85,7 @@ const openCreditInvoices = async (db, { shopIds = null, routeId = null, staffId 
        ${where.length ? "AND " + where.join(" AND ") : ""}`,
     params
   );
-  const tracking = [...new Set(rows.filter((r) => r.status === "settled" && r.final_sale_tracking_id).map((r) => r.final_sale_tracking_id))];
-  const deleted = new Set();
-  for (let k = 0; k < tracking.length; k += 1000) {
-    const [gone] = await db.query("SELECT DISTINCT sale_tracking_Id FROM final_sale WHERE isActive = 0 AND sale_tracking_Id IN (?)", [tracking.slice(k, k + 1000)]);
-    for (const g of gone) deleted.add(String(g.sale_tracking_Id));
-  }
-  return rows.filter((r) => !(r.status === "settled" && r.final_sale_tracking_id && deleted.has(String(r.final_sale_tracking_id))));
+  return capByBooks(db, rows, "owed");
 };
 
 // Adds a collected amount to the office sale behind a settled invoice, the same way the web's

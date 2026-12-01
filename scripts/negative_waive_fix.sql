@@ -1,3 +1,4 @@
+-- One-time script, written when a salesperson's credit did not include shop dues. Do not use its figures after that changed.
 -- FIX: takes back only the part of a waive-off that was never owed, so the credit becomes ZERO.
 -- (Money really paid extra stays as a minus figure.) Newest waive-off records are corrected first.
 -- Changed rows are copied first to app_waive_offs_before_fix and final_sale_before_fix.

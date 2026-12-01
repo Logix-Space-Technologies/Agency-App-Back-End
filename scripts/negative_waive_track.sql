@@ -1,3 +1,4 @@
+-- One-time script, written when a salesperson's credit did not include shop dues. Do not use its figures after that changed.
 -- TRACK (read only): salespeople whose credit went below zero although credit was waived off.
 -- Only temporary tables are made; nothing is changed.
 --   mysql -u USER -p DATABASE < scripts/negative_waive_track.sql

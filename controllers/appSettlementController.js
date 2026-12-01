@@ -3,7 +3,8 @@ const { logUserActivity } = require("../utils/logUserActivity");
 const { getISTTimestamp, getISTDate } = require("../utils/dateUtils");
 const { postInvoiceTx, trackingId, nextNgstNumber } = require("../utils/appSettle");
 const { dayInfo, trayBalances } = require("./appDayController");
-const { OUTSTANDING_SQL, COLLECTED_JOIN } = require("../utils/appDues");
+const { openCreditInvoices } = require("../utils/appDues");
+const { carriedIds, uncountedCollections } = require("../utils/appCredit");
 const { deletedByAdmin } = require("../utils/appInvoiceStatus");
 const { CURRENT_STOCK_SQL } = require("../utils/appStock");
 const { coverWaitingRequests } = require("../utils/appCover");
@@ -174,70 +175,93 @@ const loadDay = async (db, staffId, date, lock = false) => {
 
 exports.loadDay = loadDay;
 
-// What the salesperson should hand over for the day: payments taken on their invoices plus any old dues
-// they collected that day (with a bill or on their own), by method.
-const expectedHandover = async (db, staffId, date, totals) => {
-  // A second settlement on the same day only counts what came in after the first one, so nothing is counted twice.
+// Money collected from shops on earlier days that no settlement has counted (collected on a day with no bills, or after
+// that day was settled). It is added to this day's handover. Days that still have bills to settle keep their own.
+const earlierUncounted = async (db, staffId, date) => {
+  const open = (await uncountedCollections(db, staffId)).filter((p) => p.date < date);
+  if (!open.length) return [];
+  const [waiting] = await db.query(
+    "SELECT DISTINCT DATE_FORMAT(invoice_date, '%Y-%m-%d') AS d FROM app_invoices WHERE staff_id = ? AND status = 'pending'",
+    [staffId]
+  );
+  const own = new Set(waiting.map((w) => w.d));
+  return open.filter((p) => !own.has(p.date));
+};
+
+// What a day's handover takes from app_payments: the day's own payments (after an earlier settlement of the same day
+// only newer ones, and none already carried into another day) and the earlier uncounted ones.
+const handoverPayments = async (db, staffId, date) => {
   const [[last]] = await db.query(
     `SELECT DATE_FORMAT(MAX(settled_at), '%Y-%m-%d %H:%i:%s') AS at
      FROM app_day_settlements WHERE staff_id = ? AND settle_date = ? AND invoice_count > 0`,
     [staffId, date]
   );
+  return {
+    after: last && last.at,
+    taken: [...(await carriedIds(db, staffId))],
+    carried: (await earlierUncounted(db, staffId, date)).map((p) => p.payment_id),
+  };
+};
+
+// What the salesperson should hand over for the day: payments taken on their invoices plus any old dues
+// they collected that day (with a bill or on their own), and earlier ones no settlement has counted, by method.
+const expectedHandover = async (db, staffId, date, totals) => {
+  // A second settlement on the same day only counts what came in after the first one, so nothing is counted twice.
+  const { after, taken, carried } = await handoverPayments(db, staffId, date);
+  const own = `DATE(created_at) = ? ${after ? "AND created_at > ?" : ""} ${taken.length ? "AND payment_id NOT IN (?)" : ""}`;
   const [[d]] = await db.query(
     `SELECT COALESCE(SUM(cash_amount), 0) AS cash, COALESCE(SUM(upi_amount), 0) AS upi, COALESCE(SUM(card_amount), 0) AS card
-     FROM app_payments WHERE staff_id = ? AND DATE(created_at) = ? ${last && last.at ? "AND created_at > ?" : ""}`,
-    last && last.at ? [staffId, date, last.at] : [staffId, date]
+     FROM app_payments WHERE staff_id = ? AND ((${own}) ${carried.length ? "OR payment_id IN (?)" : ""})`,
+    [staffId, date, ...(after ? [after] : []), ...(taken.length ? [taken] : []), ...(carried.length ? [carried] : [])]
   );
   const cash = money(totals.cash + Number(d.cash));
   const upi = money(totals.upi + Number(d.upi));
   const card = money(totals.card + Number(d.card));
-  return { cash, upi, card, total: money(cash + upi + card), dues_cash: Number(d.cash), dues_upi: Number(d.upi), dues_card: Number(d.card) };
+  return {
+    cash, upi, card, total: money(cash + upi + card), dues_cash: Number(d.cash), dues_upi: Number(d.upi), dues_card: Number(d.card),
+    ...(carried.length ? { carried_payment_ids: carried } : {}),
+  };
 };
 exports.expectedHandover = expectedHandover;
 
 // Shops that still owe this salesperson money for bills made before [date]: what is still unpaid on those
 // bills, shop by shop (the salesperson's to collect).
 const pendingOldDues = async (db, staffId, date) => {
-  const [rows] = await db.query(
-    `SELECT s.shop_name, COUNT(*) AS bills, DATE_FORMAT(MIN(i.invoice_date), '%Y-%m-%d') AS oldest,
-            SUM(${OUTSTANDING_SQL}) AS due
-     FROM app_invoices i ${COLLECTED_JOIN}
-     JOIN app_shops s ON s.shop_id = i.shop_id
-     WHERE i.staff_id = ? AND i.invoice_date < ? AND i.status <> 'rejected' AND NOT ${deletedByAdmin("i")}
-       AND ${OUTSTANDING_SQL} > 0.004
-     GROUP BY s.shop_id, s.shop_name ORDER BY due DESC`,
-    [staffId, date]
-  );
-  const list = rows.map((r) => ({ shop_name: r.shop_name, bills: Number(r.bills), oldest: r.oldest, due: money(r.due) }));
+  const open = (await openCreditInvoices(db, { staffId })).filter((r) => r.ymd < date);
+  const byShop = new Map();
+  for (const r of open) {
+    const e = byShop.get(r.shop_id) || { shop_id: r.shop_id, bills: 0, oldest: r.ymd, due: 0 };
+    e.bills += 1;
+    e.due = money(e.due + r.owed);
+    if (r.ymd < e.oldest) e.oldest = r.ymd;
+    byShop.set(r.shop_id, e);
+  }
+  const [names] = byShop.size ? await db.query("SELECT shop_id, shop_name FROM app_shops WHERE shop_id IN (?)", [[...byShop.keys()]]) : [[]];
+  const nameOf = new Map(names.map((n) => [n.shop_id, n.shop_name]));
+  const list = [...byShop.values()]
+    .map((e) => ({ shop_name: nameOf.get(e.shop_id) || `Shop ${e.shop_id}`, bills: e.bills, oldest: e.oldest, due: e.due }))
+    .sort((a, b) => b.due - a.due);
   return { rows: list, total: money(list.reduce((t, r) => t + r.due, 0)) };
 };
 
-// Payments the salesperson took that day against bills of earlier days (old dues), shop by shop.
-// Counted the same way as expectedHandover: after an earlier settlement of the same day only newer payments.
+// Payments the salesperson took that day against bills of earlier days (old dues), shop by shop, with the earlier
+// uncounted ones the day's handover includes (their time shows the date too).
+// Counted the same way as expectedHandover.
 const oldDuesList = async (db, staffId, date, window) => {
   // `window` = { after, upTo } rebuilds the list of a day that was settled before it was saved with the settlement.
-  let after;
-  if (window) {
-    after = window.after;
-  } else {
-    const [[last]] = await db.query(
-      `SELECT DATE_FORMAT(MAX(settled_at), '%Y-%m-%d %H:%i:%s') AS at
-       FROM app_day_settlements WHERE staff_id = ? AND settle_date = ? AND invoice_count > 0`,
-      [staffId, date]
-    );
-    after = last && last.at;
-  }
+  const { after, taken, carried } = window ? { after: window.after, taken: [], carried: [] } : await handoverPayments(db, staffId, date);
   const upTo = window && window.upTo;
+  const own = `DATE(p.created_at) = ? ${after ? "AND p.created_at > ?" : ""} ${upTo ? "AND p.created_at <= ?" : ""} ${taken.length ? "AND p.payment_id NOT IN (?)" : ""} AND i.invoice_date <> ?`;
   const [rows] = await db.query(
-    `SELECT p.payment_id, DATE_FORMAT(p.created_at, '%H:%i') AS paid_at, s.shop_name, i.invoice_no,
+    `SELECT p.payment_id, DATE_FORMAT(p.created_at, IF(DATE(p.created_at) = ?, '%H:%i', '%d-%m %H:%i')) AS paid_at, s.shop_name, i.invoice_no,
             DATE_FORMAT(i.invoice_date, '%Y-%m-%d') AS bill_date, a.amount, p.cash_amount, p.upi_amount, p.card_amount
      FROM app_payment_allocations a
      JOIN app_payments p ON p.payment_id = a.payment_id
      JOIN app_invoices i ON i.app_invoice_id = a.invoice_id
      JOIN app_shops s ON s.shop_id = p.shop_id
-     WHERE p.staff_id = ? AND DATE(p.created_at) = ? ${after ? "AND p.created_at > ?" : ""} ${upTo ? "AND p.created_at <= ?" : ""} AND i.invoice_date <> ?
+     WHERE p.staff_id = ? AND ((${own}) ${carried.length ? "OR p.payment_id IN (?)" : ""})
      ORDER BY p.payment_id, i.invoice_date`,
-    [staffId, date, ...(after ? [after] : []), ...(upTo ? [upTo] : []), date]
+    [date, staffId, date, ...(after ? [after] : []), ...(upTo ? [upTo] : []), ...(taken.length ? [taken] : []), date, ...(carried.length ? [carried] : [])]
   );
   return rows.map((r) => ({
     shop_name: r.shop_name, invoice_no: r.invoice_no, bill_date: r.bill_date, paid_at: r.paid_at, amount: money(r.amount),
@@ -400,6 +424,8 @@ exports.settleDay = async (req, res) => {
     if (!staffId || !isDate(date)) throw fail(400, "Choose a salesperson and a date");
 
     await connection.beginTransaction();
+    // One settlement per salesperson at a time (the lock comes before any read), so earlier shop money is not carried twice.
+    await connection.query("SELECT user_id FROM users WHERE user_id = ? FOR UPDATE", [staffId]);
     const day = await loadDay(connection, staffId, date, true);
     if (day.invoices.length === 0) throw fail(400, "There are no pending invoices for this day");
 
