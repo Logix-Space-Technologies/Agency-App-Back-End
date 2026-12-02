@@ -126,14 +126,13 @@ const shortages = async (db, staffId) => {
 // Money paid over what was due: an app day handed over or paid more than it needed to, or a marketing bill paid above
 // its amount. View Credit adds these (negative) lines into the salesperson's total, so they have to come off what can
 // be waived off, or the total goes below zero. { staff_id: amount }
-const extraPaid = async (db, staffId) => {
-  const extra = {};
-  const add = (id, amt) => { extra[id] = money((extra[id] || 0) + amt); };
+const extraPaidItems = async (db, staffId) => {
+  const items = [];
   // Only days with money handed over in excess, or paid later in View Credit, can end up negative.
   const where = `details IS NOT NULL AND invoice_count > 0 AND (details LIKE '%"credit_payments"%'
     OR (details NOT LIKE '%"difference":-%' AND details NOT LIKE '%"difference":0,%' AND details NOT LIKE '%"difference":0}%'))`;
   const [rows] = await db.query(
-    `SELECT settlement_id, staff_id, details FROM app_day_settlements WHERE ${staffId ? "staff_id = ? AND " : ""}${where}`,
+    `SELECT settlement_id, staff_id, DATE_FORMAT(settle_date, '%Y-%m-%d') AS settle_date, details FROM app_day_settlements WHERE ${staffId ? "staff_id = ? AND " : ""}${where}`,
     staffId ? [staffId] : []
   );
   const waived = await waivedShortByDay(db);
@@ -142,17 +141,23 @@ const extraPaid = async (db, staffId) => {
     try { det = typeof row.details === "string" ? JSON.parse(row.details) : row.details; } catch (e) { det = null; }
     if (!det || det.undone || !det.handover || !det.handover.received) continue;
     const owed = officeCreditOfDay(det, waived[row.settlement_id] || 0);
-    if (owed < -0.004) add(row.staff_id, -owed);
+    if (owed < -0.004) items.push({ staff_id: row.staff_id, kind: "day", settlement_id: row.settlement_id, date: row.settle_date, amount: money(-owed), invoice_no: det.invoice_no || null });
   }
   const credit = "((fs.TotalAmount - (COALESCE(fs.FuelExpenses, 0) + COALESCE(fs.VehcileServiceExpenses, 0) + COALESCE(fs.OtherExpenses, 0))) - fs.AmountPaid)";
   const [bills] = await db.query(
-    `SELECT fs.UserId AS staff_id, -SUM(${credit}) AS amt FROM final_sale fs
+    `SELECT fs.UserId AS staff_id, fs.invoiceNumber, DATE_FORMAT(fs.DateofTransaction, '%Y-%m-%d') AS date, -${credit} AS amt FROM final_sale fs
      JOIN (SELECT sale_tracking_Id, MIN(sale_type) AS sale_type FROM sales GROUP BY sale_tracking_Id) s
        ON fs.sale_tracking_Id = s.sale_tracking_Id AND s.sale_type = 'marketing'
-     WHERE fs.isActive = 1 ${staffId ? "AND fs.UserId = ?" : ""} AND ${credit} < -0.004 GROUP BY fs.UserId`,
+     WHERE fs.isActive = 1 ${staffId ? "AND fs.UserId = ?" : ""} AND ${credit} < -0.004`,
     staffId ? [staffId] : []
   );
-  for (const b of bills) add(b.staff_id, Number(b.amt));
+  for (const b of bills) items.push({ staff_id: b.staff_id, kind: "bill", settlement_id: null, date: b.date, amount: money(b.amt), invoice_no: b.invoiceNumber || null });
+  return items;
+};
+
+const extraPaid = async (db, staffId) => {
+  const extra = {};
+  for (const i of await extraPaidItems(db, staffId)) extra[i.staff_id] = money((extra[i.staff_id] || 0) + i.amount);
   return extra;
 };
 
@@ -230,19 +235,35 @@ const historyRows = async (db, { staffId = null, kind = null, from = null, to = 
 exports.myCredits = async (req, res) => {
   try {
     const staffId = req.staff.user_id;
-    const [due, shop, history] = await Promise.all([
-      officeDue(pool, staffId), shopCredit(pool, staffId), historyRows(pool, { staffId, limit: 60 }),
+    // Optional period (YYYY-MM-DD): lines are kept by their day (settlement day, bill date, waive-off day).
+    const ymd = /^\d{4}-\d{2}-\d{2}$/;
+    const from = ymd.test(String(req.query.from || "")) ? String(req.query.from) : null;
+    const to = ymd.test(String(req.query.to || "")) ? String(req.query.to) : null;
+    const inRange = (day) => {
+      const d = String(day || "").slice(0, 10);
+      return (!from || d >= from) && (!to || d <= to);
+    };
+    const [due, shop, history, extraAll] = await Promise.all([
+      officeDue(pool, staffId), shopCredit(pool, staffId, from || to ? inRange : null), historyRows(pool, { staffId, limit: 60 }), extraPaidItems(pool, staffId),
     ]);
-    const items = due.items;
+    const items = due.items.filter((s) => inRange(s.date));
+    const extraItems = extraAll.filter((e) => inRange(e.date)).sort((a, b) => (a.date < b.date ? 1 : -1));
+    const gross = money(items.reduce((t, s) => t + s.owed, 0));
+    const excess = money(extraItems.reduce((t, e) => t + e.amount, 0));
     // The salesperson's whole credit: short and bills (less paid extra) and the money still with the shops they billed.
-    const balance = money(due.gross - due.excess + shop.total);
-    const waivedHistory = history.filter((h) => !h.reversed).map((h) => ({
+    const balance = money(gross - excess + shop.total);
+    const waivedHistory = history.filter((h) => !h.reversed && inRange(h.created_at)).map((h) => ({
       batch_id: h.batch_id, label: h.label, shop_name: h.shop_name, amount: h.amount, reason: h.reason, created_at: h.created_at, created_by: h.created_by,
     }));
     res.json({
+      period: { from, to },
       total: Math.max(0, balance),
       balance, // below zero: paid more than was due
-      short: { total: due.net, gross: due.gross, excess: due.excess, items: items.map((s) => ({ kind: s.kind, label: s.label, settlement_id: s.settlement_id, invoice_no: s.invoice_no || null, date: s.date, amount: s.amount, waived: s.waived, owed: s.owed })) },
+      short: {
+        total: Math.max(0, money(gross - excess)), gross, excess,
+        items: items.map((s) => ({ kind: s.kind, label: s.label, settlement_id: s.settlement_id, invoice_no: s.invoice_no || null, date: s.date, amount: s.amount, waived: s.waived, owed: s.owed })),
+        extra_items: extraItems.map((e) => ({ kind: e.kind, settlement_id: e.settlement_id, invoice_no: e.invoice_no, date: e.date, amount: e.amount })),
+      },
       shop: { total: shop.total, shops: shop.shops.map((s) => ({ shop_id: s.shop_id, shop_name: s.shop_name, route_name: s.route_name, owed: s.owed, bills: s.invoices, oldest: s.oldest })) },
       waived: { total: money(waivedHistory.reduce((t, h) => t + h.amount, 0)), items: waivedHistory },
     });
