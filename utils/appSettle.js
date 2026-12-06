@@ -1,6 +1,7 @@
 const { getISTTimestamp, getISTDate } = require("./dateUtils");
 const { postAllocation } = require("./appDues");
 const crypto = require("crypto");
+const { assertInStock } = require("./stockGuard");
 
 const trackingId = () => crypto.randomBytes(8).toString("base64url").replace(/[-_]/g, "x").slice(0, 10);
 
@@ -34,6 +35,9 @@ const postInvoiceTx = async (connection, invoiceId, adminId, { checkAllocation =
   const shop = shopRows[0];
   const [items] = await connection.query("SELECT * FROM app_invoice_items WHERE app_invoice_id = ?", [invoiceId]);
   if (!shop || items.length === 0) throw new Error("Invoice has no shop or items");
+
+  // Nothing is sold without stock: what the invoice sells has to be in the system stock (free replacements leave as damage).
+  await assertInStock(connection, items.filter((it) => Number(it.sold_price) !== 0).map((it) => ({ product_id: it.product_id, quantity: it.quantity })));
 
   // The shop becomes a normal customer the first time one of its invoices is settled.
   let customerId = shop.customer_id;

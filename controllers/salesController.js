@@ -338,6 +338,8 @@ exports.updateSaleExpenses = async (req, res) => {
 // original sale entry stays intact for audit purposes. final_sale.TotalAmount
 // and isSettled are recomputed from the sales rows rather than patched, so
 // they can't drift if this is called more than once.
+const { assertInStock, stockRefusal } = require("../utils/stockGuard");
+
 exports.updateSaleItem = async (req, res) => {
   let connection;
   try {
@@ -387,6 +389,7 @@ exports.updateSaleItem = async (req, res) => {
     );
 
     if (deltaQty !== 0 || deltaDamaged !== 0 || deltaLoss !== 0) {
+      if (deltaQty > 0) await assertInStock(connection, [{ product_id: existing.product_id, quantity: deltaQty }]);
       await connection.execute(
         `UPDATE stock
          SET quantity = quantity - ?, Damage_Qty = Damage_Qty + ?, Loss_Qty = Loss_Qty + ?
@@ -465,6 +468,7 @@ exports.updateSaleItem = async (req, res) => {
     res.json({ message: "Sale item updated successfully" });
   } catch (error) {
     if (connection) await connection.rollback();
+    if (stockRefusal(res, error)) return;
     console.error("Error in updateSaleItem:", error);
     res.status(500).json({ error: "Database error" });
   } finally {
@@ -1513,7 +1517,8 @@ exports.addDirectSales = async (req, res) => {
 
       console.log(sale_id);
 
-      // Update stock
+      // Update stock: a sale cannot take more than the system has (damaged pieces come back, so only the rest leaves)
+      await assertInStock(connection, [{ product_id, quantity: Number(quantity) - (Number(damaged_quantity) || 0) }]);
       await connection.execute(
         `UPDATE stock SET quantity = quantity + ? - ?, Damage_Qty= Damage_Qty + ? WHERE  product_id = ?`,
         [damaged_quantity, quantity, damaged_quantity, product_id]
@@ -1574,6 +1579,7 @@ exports.addDirectSales = async (req, res) => {
     }
     await connection.rollback();
     //connection.release();
+    if (stockRefusal(res, err)) return;
     console.error("Error processing direct sale:", err);
     res.status(500).json({ message: "Internal server error" });
   } finally {
@@ -1932,6 +1938,7 @@ exports.addSalesFromDailyAllocation = async (req, res) => {
       const newSaleId = insertResult.insertId;
       console.log("New sale created with ID:", newSaleId);
 
+      await assertInStock(connection, [{ product_id, quantity: quantity_sold }]);
       await connection.execute(
         `UPDATE stock
                  SET quantity = quantity - ? , Damage_Qty=Damage_Qty + ? , Loss_Qty = Loss_Qty + ?
@@ -2014,6 +2021,7 @@ exports.addSalesFromDailyAllocation = async (req, res) => {
     res.json({ message: "Sales added successfully", sales: salesResults,finalSaleRecord: finalSaleRecord });
   } catch (error) {
     if (connection) await connection.rollback();
+    if (stockRefusal(res, error)) return;
     console.error("Error in addSales:", error);
     res.status(500).json({ error: "Database error" });
   } finally {
@@ -2079,6 +2087,7 @@ exports.addSales = async (req, res) => {
     const newSaleId = saleResult.insertId;
 
     // Update stock
+    await assertInStock(connection, [{ product_id, quantity: quantity_sold }]);
     const [stockUpdateResult] = await connection.execute(
       "UPDATE stock SET quantity = quantity - ? WHERE product_id = ? AND price_id = ? AND `isActive`=1",
       [quantity_sold, product_id, price_id]
@@ -2131,6 +2140,7 @@ exports.addSales = async (req, res) => {
     });
   } catch (error) {
     if (connection) await connection.rollback();
+    if (stockRefusal(res, error)) return;
     console.error("Error in addSales:", error);
     res.status(500).json({ error: "Database error" });
   } finally {
@@ -2768,6 +2778,8 @@ exports.submitAllProductReturns = async (req, res) => {
           [returned_quantity, product_id]
         );
       }
+      // The replacement piece given to the customer comes out of good stock, so there has to be one.
+      if (damaged_replacement_quantity > 0) await assertInStock(connection, [{ product_id, quantity: damaged_replacement_quantity }]);
       if (damaged_refund_quantity > 0 || damaged_replacement_quantity > 0) {
         let damaged_count =
           damaged_refund_quantity + damaged_replacement_quantity;
@@ -2811,6 +2823,7 @@ exports.submitAllProductReturns = async (req, res) => {
       .json({ message: "Returns and stock updated successfully." });
   } catch (error) {
     if (connection) await connection.rollback();
+    if (stockRefusal(res, error)) return;
     console.log(error);
     res.status(500).json({ error: "Database error" });
   } finally {
