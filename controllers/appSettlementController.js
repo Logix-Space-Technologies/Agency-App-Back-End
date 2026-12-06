@@ -6,6 +6,7 @@ const { dayInfo, trayBalances } = require("./appDayController");
 const { OUTSTANDING_SQL, COLLECTED_JOIN } = require("../utils/appDues");
 const { deletedByAdmin } = require("../utils/appInvoiceStatus");
 const { CURRENT_STOCK_SQL } = require("../utils/appStock");
+const { assertFreeStock } = require("../utils/stockGuard");
 const { coverWaitingRequests } = require("../utils/appCover");
 
 const isDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ""));
@@ -364,8 +365,8 @@ exports.topUpAllocation = async (req, res) => {
     const added = [];
     const warnings = [];
     for (const p of missing) {
-      const [[s]] = await connection.query(`SELECT ${CURRENT_STOCK_SQL(String(Number(p.product_id)))} AS available`);
-      if (Number(s.available) < p.to_add) warnings.push(`${p.product_name}: adding ${p.to_add} but the store shows only ${Math.max(0, Number(s.available))} free`);
+      // An allocation takes stock out of the free stock: it is refused when the store does not have that much free.
+      await assertFreeStock(connection, [{ product_id: p.product_id, quantity: p.to_add }]);
       await connection.query(
         `INSERT INTO daily_stock_allocation (marketing_staff_id, product_id, allocated_quantity, date, addedDate, isActive, converted_to_sales, addedBy, created)
          VALUES (?, ?, ?, ?, now(), 1, 0, ?, ?)`,

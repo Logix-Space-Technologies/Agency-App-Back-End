@@ -2,6 +2,7 @@ const pool = require('../config/db');
 const { getISTTimestamp, isTooOld, MAX_BACKDATE_DAYS } = require('../utils/dateUtils');
 const { logUserActivity } = require("../utils/logUserActivity");
 const { coverWaitingRequests } = require("../utils/appCover");
+const { assertFreeStock, stockRefusal } = require("../utils/stockGuard");
 
 // Every never-converted daily_stock_allocation row for one product - the
 // exact thing that gets summed into "Outstanding Staff Allocation" on the
@@ -307,6 +308,9 @@ exports.addDailyStockAllocation = async (req, res) => {
         }
       }
 
+      // An allocation takes stock out of the free stock, so there has to be that much free.
+      await assertFreeStock(connection, allocations.filter((a) => !skipped.includes(a.product_id)).map((a) => ({ product_id: a.product_id, quantity: a.allocated_quantity })));
+
       for (const alloc of allocations) {
         const { product_id, allocated_quantity } = alloc;
         if (skipped.includes(product_id)) continue;
@@ -334,6 +338,7 @@ exports.addDailyStockAllocation = async (req, res) => {
       res.json({ message: skipped.length ? 'daily stock allocations added (a repeated row was ignored)' : 'daily stock allocations added successfully', skipped });
     } catch (error) {
       if (connection) await connection.rollback();
+      if (stockRefusal(res, error)) return;
       console.error(error);
       res.status(500).json({ error: 'Database error' });
     } finally {
