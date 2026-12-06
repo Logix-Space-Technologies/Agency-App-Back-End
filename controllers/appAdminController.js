@@ -454,7 +454,7 @@ exports.invoiceDetail = async (req, res) => {
     if (!rows[0]) return res.status(404).json({ message: "Invoice not found" });
 
     const [items] = await pool.query(
-      `SELECT it.product_id, p.product_name, it.quantity, it.system_price, it.sold_price, it.line_total,
+      `SELECT it.item_id, it.product_id, p.product_name, it.quantity, it.system_price, it.sold_price, it.line_total,
               ${CURRENT_STOCK_SQL('it.product_id')} AS stock_now
        FROM app_invoice_items it JOIN products p ON p.product_id = it.product_id
        WHERE it.app_invoice_id = ? ORDER BY it.item_id`,
