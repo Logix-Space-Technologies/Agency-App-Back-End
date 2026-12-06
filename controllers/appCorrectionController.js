@@ -278,3 +278,148 @@ exports.deleteBill = async (req, res) => {
     connection.release();
   }
 };
+
+// ---- change the item of one line on a settled bill
+//
+// For a bill entered with the wrong item (Milma Ghee sold, SMP Ghee billed). The amount, payments and totals of the bill and
+// of the day stay as they are: only the item changes. The old item's pieces go back into stock, the new item's come out
+// (refused when it has no stock), the sale line and the stock ledger move to the new item, and the day's saved item lines
+// (sold and amount) follow. What was entered at settlement for allocation, balance, damage and loss is not changed.
+exports.changeItem = async (req, res) => {
+  const connection = await pool.getConnection();
+  try {
+    await ensureTable().catch(() => {});
+    const { assertInStock } = require("../utils/stockGuard");
+    const invoiceId = Number(req.body.app_invoice_id);
+    const itemId = Number(req.body.item_id);
+    const newProductId = Number(req.body.new_product_id);
+    const adminId = req.body.userId || null;
+    const reason = text(req.body.reason, 300);
+    if (!invoiceId || !itemId || !newProductId) throw fail(400, "Choose the bill, the line and the new item");
+    if (!reason) throw fail(400, "Write the reason for changing the item");
+
+    await connection.beginTransaction();
+    const [rows] = await connection.query(
+      `SELECT app_invoice_id, invoice_no, staff_id, status, final_sale_tracking_id, DATE_FORMAT(invoice_date, '%Y-%m-%d') AS invoice_date
+       FROM app_invoices WHERE app_invoice_id = ? FOR UPDATE`,
+      [invoiceId]
+    );
+    const inv = rows[0];
+    if (!inv) throw fail(404, "Bill not found");
+    if (inv.status !== "settled") throw fail(400, "Only a settled bill is changed here. Use Edit invoice for a bill that is not settled yet.");
+    const tracking = inv.final_sale_tracking_id;
+    if (!tracking) throw fail(400, "This bill has no sale in the books");
+    const [[live]] = await connection.query("SELECT COUNT(*) AS n FROM final_sale WHERE sale_tracking_Id = ? AND isActive = 1", [tracking]);
+    if (!live.n) throw fail(400, "This bill was deleted from the books, so its item cannot be changed.");
+    try {
+      const [ret] = await connection.query("SELECT 1 FROM direct_sale_return WHERE sale_tracking_Id = ? LIMIT 1", [tracking]);
+      if (ret.length) throw fail(400, "This bill has a sales return. Remove the return first.");
+    } catch (e) {
+      if (e.status) throw e;
+    }
+
+    const [[item]] = await connection.query("SELECT * FROM app_invoice_items WHERE item_id = ? AND app_invoice_id = ? FOR UPDATE", [itemId, invoiceId]);
+    if (!item) throw fail(404, "That line is not on this bill");
+    const oldProductId = Number(item.product_id);
+    if (oldProductId === newProductId) throw fail(400, "Choose a different item");
+    if (Number(item.sold_price) === 0) throw fail(400, "This line is a free replacement for a damaged piece, not a sale. Delete the bill instead.");
+    const [[dup]] = await connection.query("SELECT COUNT(*) AS n FROM app_invoice_items WHERE app_invoice_id = ? AND product_id = ?", [invoiceId, newProductId]);
+    if (dup.n > 0) throw fail(400, "That item is already on this bill. Change the quantity on that line instead.");
+
+    const [[newProduct]] = await connection.query("SELECT product_id, product_name FROM products WHERE product_id = ? AND isActive = 1", [newProductId]);
+    if (!newProduct) throw fail(400, "That item is not available");
+    const [[oldProduct]] = await connection.query("SELECT product_name FROM products WHERE product_id = ?", [oldProductId]);
+    const [price] = await connection.query(
+      `SELECT price_id FROM product_prices WHERE product_id = ? AND isActive = 1 AND effective_date <= ? ORDER BY effective_date DESC, price_id DESC LIMIT 1`,
+      [newProductId, inv.invoice_date]
+    );
+    if (!price[0]) throw fail(400, `${newProduct.product_name} has no price for ${inv.invoice_date}. Add its price first.`);
+
+    const qty = Number(item.quantity);
+    const [saleRows] = await connection.query(
+      "SELECT sale_id, quantity_sold FROM sales WHERE sale_tracking_Id = ? AND product_id = ? AND isActive = 1 ORDER BY (quantity_sold = ?) DESC, sale_id LIMIT 1 FOR UPDATE",
+      [tracking, oldProductId, qty]
+    );
+    if (!saleRows[0]) throw fail(400, "The sale line for this item was not found in the books");
+
+    // The day that carried the bill.
+    const [sets] = await connection.query(
+      "SELECT settlement_id, details FROM app_day_settlements WHERE staff_id = ? AND settle_date = ? AND invoice_count > 0 ORDER BY settlement_id DESC FOR UPDATE",
+      [inv.staff_id, inv.invoice_date]
+    );
+    let settlement = null, d = null;
+    for (const s of sets) {
+      try {
+        const det = JSON.parse(s.details);
+        if (!det.undone && (det.invoices || []).some((x) => x.invoice_id === invoiceId)) { settlement = s; d = det; break; }
+      } catch (e) { /* skip a record that cannot be read */ }
+    }
+
+    // Stock: the new item must have the pieces; the old item gets them back.
+    await assertInStock(connection, [{ product_id: newProductId, quantity: qty }]);
+    await connection.query("UPDATE stock SET quantity = quantity + ? WHERE product_id = ? AND isActive = 1", [qty, oldProductId]);
+    await connection.query("UPDATE stock SET quantity = quantity - ? WHERE product_id = ? AND isActive = 1", [qty, newProductId]);
+    const [[oldStock]] = await connection.query("SELECT stock_id FROM stock WHERE product_id = ? AND isActive = 1 ORDER BY stock_id LIMIT 1", [oldProductId]);
+    const [[newStock]] = await connection.query("SELECT stock_id FROM stock WHERE product_id = ? AND isActive = 1 ORDER BY stock_id LIMIT 1", [newProductId]);
+    if (newStock) {
+      const [moved] = oldStock
+        ? await connection.query(
+            "UPDATE stock_History SET stock_Id = ? WHERE ReferenceInvoiceOrSale = ? AND stock_Id = ? AND stock_type = 'sale' AND Qty = ? LIMIT 1",
+            [newStock.stock_id, tracking, oldStock.stock_id, -qty]
+          )
+        : [{ affectedRows: 0 }];
+      if (!moved.affectedRows) {
+        await connection.query(
+          `INSERT INTO stock_History (stock_Id, Qty, stock_type, AddedDate, AddedBy, CreditOrDebit, ReferenceInvoiceOrSale)
+           VALUES (?, ?, 'sale', ?, ?, 'debit', ?)`,
+          [newStock.stock_id, -qty, inv.invoice_date, adminId || 0, tracking]
+        );
+      }
+    }
+    await connection.query("UPDATE sales SET product_id = ?, price_id = ? WHERE sale_id = ?", [newProductId, price[0].price_id, saleRows[0].sale_id]);
+    await connection.query("UPDATE app_invoice_items SET product_id = ?, price_id = ? WHERE item_id = ?", [newProductId, price[0].price_id, itemId]);
+
+    // The day's saved item lines follow: what was sold, and the amount.
+    let note = "The settlement record could not be found, so its saved item lines were not changed.";
+    if (settlement && d) {
+      const line = money(item.line_total);
+      d.items = Array.isArray(d.items) ? d.items : [];
+      const from = d.items.find((x) => Number(x.product_id) === oldProductId);
+      if (from) { from.sold = Math.max(0, Number(from.sold || 0) - qty); from.amount = money(Number(from.amount || 0) - line); }
+      const to = d.items.find((x) => Number(x.product_id) === newProductId);
+      if (to) { to.sold = Number(to.sold || 0) + qty; to.amount = money(Number(to.amount || 0) + line); }
+      else {
+        d.items.push({
+          product_id: newProductId, product_name: newProduct.product_name, allocated: 0, sold: qty, free: 0, balance: 0, damaged: 0, loss: 0,
+          amount: line, price: money(item.sold_price), charged_qty: 0, charged_amount: 0, excess_qty: 0, excess_amount: 0, adj_price: 0,
+          over_sold: false, not_allocated: true, reported_damage: 0,
+        });
+      }
+      d.item_changes = [...(d.item_changes || []), {
+        invoice_id: invoiceId, invoice_no: inv.invoice_no, item_id: itemId, quantity: qty, amount: line,
+        from_product_id: oldProductId, from_name: oldProduct ? oldProduct.product_name : "", to_product_id: newProductId, to_name: newProduct.product_name,
+        reason, at: getISTTimestamp(), by: adminId,
+      }];
+      await connection.query("UPDATE app_day_settlements SET details = ? WHERE settlement_id = ?", [JSON.stringify(d), settlement.settlement_id]);
+      note = `The day's settlement (No. ${settlement.settlement_id}) now shows the new item. Its allocation, balance, damage and loss are as entered then; if those were entered for the wrong item, use Undo settlement for that day.`;
+    }
+
+    await closeFor(connection, invoiceId, adminId, `Item changed: ${reason}`);
+    await connection.commit();
+    await logUserActivity({
+      req, user_id: adminId,
+      action: `App invoice ${inv.invoice_no}: ${qty} x ${oldProduct ? oldProduct.product_name : oldProductId} changed to ${newProduct.product_name} (${reason})`.slice(0, 250),
+      reference_type: "app_invoice", reference_id: invoiceId,
+    });
+    res.json({
+      message: `Bill ${inv.invoice_no}: ${qty} x ${oldProduct ? oldProduct.product_name : "the old item"} is now ${newProduct.product_name}. Stock moved with it, and the amount is unchanged. ${note}`,
+    });
+  } catch (error) {
+    await connection.rollback();
+    if (error.status) return res.status(error.status).json({ message: error.message });
+    console.error("changeItem error:", error);
+    res.status(500).json({ message: `Could not change the item: ${error.message}` });
+  } finally {
+    connection.release();
+  }
+};

@@ -34,6 +34,7 @@ router.post("/invoices/update", c.updateInvoice);
 router.post("/invoices/settle", c.settleInvoices);
 router.post("/invoices/reject", c.rejectInvoice);
 router.post("/invoices/delete", corr.deleteBill);
+router.post("/invoices/change-item", corr.changeItem);
 router.post("/corrections", corr.list);
 router.post("/corrections/count", corr.openCount);
 router.post("/corrections/dismiss", corr.dismiss);
