@@ -1,5 +1,6 @@
 const jwt = require("jsonwebtoken");
 const pool = require("../config/db");
+const { noteVersion } = require("../utils/appVersionSeen");
 
 const TOKEN_DAYS = 30;
 // A token older than this is swapped for a fresh one the next time the app opens, so a salesperson
@@ -43,6 +44,7 @@ const requireStaff = async (req, res, next) => {
       return res.status(401).json({ message: "This login is blocked. Contact the office." });
     }
     req.staff = user;
+    noteVersion(req, user.user_id);
     req.tokenIssuedAt = payload.iat;
     next();
   } catch (error) {

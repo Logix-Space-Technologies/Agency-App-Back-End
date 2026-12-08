@@ -9,6 +9,7 @@ const { CURRENT_STOCK_SQL } = require("../utils/appStock");
 const { assertFreeStock } = require("../utils/stockGuard");
 const { coverWaitingRequests } = require("../utils/appCover");
 const { ensureTable: ensureDuesHandovers, coveredUpTo, heldPayments } = require("../utils/appDuesHeld");
+const { versionsFor } = require("../utils/appVersionSeen");
 ensureDuesHandovers().catch(() => {});
 
 const isDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ""));
@@ -343,7 +344,8 @@ exports.previewDay = async (req, res) => {
     // Fuel already counted in an earlier settlement of the same day is not offered again.
     info.fuel = info.fuel.filter((f) => !f.settlement_id);
     info.fuel_total = money(info.fuel.reduce((t, f) => t + f.amount, 0));
-    res.json({ staff: staff[0], date, ...day, handover, old_dues_list: await oldDuesList(pool, staffId, date), pending_old_dues: await pendingOldDues(pool, staffId, date), vehicle: info, route_info: await routeInfo(pool, staffId, date, day.invoices.map((i) => i.app_invoice_id)) });
+    const appVersion = (await versionsFor(pool, [staffId])).get(staffId) || null;
+    res.json({ staff: staff[0], date, ...day, handover, app_version: appVersion, old_dues_list: await oldDuesList(pool, staffId, date), pending_old_dues: await pendingOldDues(pool, staffId, date), vehicle: info, route_info: await routeInfo(pool, staffId, date, day.invoices.map((i) => i.app_invoice_id)) });
   } catch (error) {
     console.error("previewDay error:", error);
     res.status(500).json({ message: "Could not load the day" });
@@ -747,9 +749,11 @@ exports.overview = async (req, res) => {
       const [u] = await pool.query("SELECT user_id, name FROM users WHERE user_id IN (?)", [ids]);
       u.forEach((x) => names.set(x.user_id, x.name));
     }
+    const versions = await versionsFor(pool, ids);
     const staff = [...byStaff.values()]
       .map((r) => ({
         ...r,
+        app_outdated: !!(versions.get(r.staff_id) && versions.get(r.staff_id).outdated),
         staff_name: names.get(r.staff_id) || `#${r.staff_id}`,
         left: Math.max(0, r.allocated - r.sold),
         balance: Math.max(0, r.allocated - r.sold) - r.damaged,
