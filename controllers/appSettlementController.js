@@ -8,6 +8,8 @@ const { deletedByAdmin } = require("../utils/appInvoiceStatus");
 const { CURRENT_STOCK_SQL } = require("../utils/appStock");
 const { assertFreeStock } = require("../utils/stockGuard");
 const { coverWaitingRequests } = require("../utils/appCover");
+const { ensureTable: ensureDuesHandovers, coveredUpTo, heldPayments } = require("../utils/appDuesHeld");
+ensureDuesHandovers().catch(() => {});
 
 const isDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ""));
 const money = (n) => Math.round((Number(n) || 0) * 100) / 100;
@@ -184,10 +186,12 @@ const expectedHandover = async (db, staffId, date, totals) => {
      FROM app_day_settlements WHERE staff_id = ? AND settle_date = ? AND invoice_count > 0`,
     [staffId, date]
   );
+  // Money already received with "Receive dues cash" is not counted again.
+  const covered = await coveredUpTo(db, staffId);
   const [[d]] = await db.query(
     `SELECT COALESCE(SUM(cash_amount), 0) AS cash, COALESCE(SUM(upi_amount), 0) AS upi, COALESCE(SUM(card_amount), 0) AS card
-     FROM app_payments WHERE staff_id = ? AND DATE(created_at) = ? ${last && last.at ? "AND created_at > ?" : ""}`,
-    last && last.at ? [staffId, date, last.at] : [staffId, date]
+     FROM app_payments WHERE staff_id = ? AND DATE(created_at) = ? AND payment_id > ? ${last && last.at ? "AND created_at > ?" : ""}`,
+    last && last.at ? [staffId, date, covered, last.at] : [staffId, date, covered]
   );
   const cash = money(totals.cash + Number(d.cash));
   const upi = money(totals.upi + Number(d.upi));
@@ -229,6 +233,7 @@ const oldDuesList = async (db, staffId, date, window) => {
     after = last && last.at;
   }
   const upTo = window && window.upTo;
+  const covered = window ? 0 : await coveredUpTo(db, staffId);
   const [rows] = await db.query(
     `SELECT p.payment_id, DATE_FORMAT(p.created_at, '%H:%i') AS paid_at, s.shop_name, i.invoice_no,
             DATE_FORMAT(i.invoice_date, '%Y-%m-%d') AS bill_date, a.amount, p.cash_amount, p.upi_amount, p.card_amount
@@ -236,9 +241,9 @@ const oldDuesList = async (db, staffId, date, window) => {
      JOIN app_payments p ON p.payment_id = a.payment_id
      JOIN app_invoices i ON i.app_invoice_id = a.invoice_id
      JOIN app_shops s ON s.shop_id = p.shop_id
-     WHERE p.staff_id = ? AND DATE(p.created_at) = ? ${after ? "AND p.created_at > ?" : ""} ${upTo ? "AND p.created_at <= ?" : ""} AND i.invoice_date <> ?
+     WHERE p.staff_id = ? AND DATE(p.created_at) = ? AND p.payment_id > ? ${after ? "AND p.created_at > ?" : ""} ${upTo ? "AND p.created_at <= ?" : ""} AND i.invoice_date <> ?
      ORDER BY p.payment_id, i.invoice_date`,
-    [staffId, date, ...(after ? [after] : []), ...(upTo ? [upTo] : []), date]
+    [staffId, date, covered, ...(after ? [after] : []), ...(upTo ? [upTo] : []), date]
   );
   return rows.map((r) => ({
     shop_name: r.shop_name, invoice_no: r.invoice_no, bill_date: r.bill_date, paid_at: r.paid_at, amount: money(r.amount),
@@ -978,5 +983,112 @@ exports.settlementDetail = async (req, res) => {
   } catch (error) {
     console.error("settlementDetail error:", error);
     res.status(500).json({ message: "Could not load the settlement" });
+  }
+};
+
+
+// ---- Dues cash still with the salesperson ----
+// Money taken from shops that no day settlement has counted yet (see utils/appDuesHeld.js).
+exports.duesHeld = async (req, res) => {
+  try {
+    await ensureDuesHandovers();
+    const rows = await heldPayments(pool, req.body.staff_id ? Number(req.body.staff_id) : null);
+    const today = getISTDate();
+    const byStaff = new Map();
+    for (const r of rows) {
+      const e = byStaff.get(r.staff_id) || { staff_id: r.staff_id, cash: 0, upi: 0, card: 0, total: 0, count: 0, oldest: r.paid_date, up_to_payment_id: 0, overdue: 0, payments: [] };
+      e.cash = money(e.cash + r.cash); e.upi = money(e.upi + r.upi); e.card = money(e.card + r.card); e.total = money(e.total + r.total);
+      e.count += 1; e.up_to_payment_id = Math.max(e.up_to_payment_id, r.payment_id);
+      if (r.paid_date < today) e.overdue = money(e.overdue + r.total);
+      e.payments.push(r);
+      byStaff.set(r.staff_id, e);
+    }
+    const ids = [...byStaff.keys()];
+    const names = new Map();
+    if (ids.length) {
+      const [u] = await pool.query("SELECT user_id, name FROM users WHERE user_id IN (?)", [ids]);
+      u.forEach((x) => names.set(x.user_id, x.name));
+    }
+    const staff = [...byStaff.values()].map((e) => ({ ...e, staff_name: names.get(e.staff_id) || `#${e.staff_id}` })).sort((a, b) => b.total - a.total);
+    const [recent] = await pool.query(
+      `SELECT h.handover_id, h.staff_id, u.name AS staff_name, DATE_FORMAT(h.created_at, '%Y-%m-%d %H:%i') AS at, h.payment_count,
+              h.expected_cash + h.expected_upi + h.expected_card AS expected, h.received_cash + h.received_upi + h.received_card AS received,
+              h.difference, h.reason, h.undone
+       FROM app_dues_handovers h LEFT JOIN users u ON u.user_id = h.staff_id
+       ${req.body.staff_id ? "WHERE h.staff_id = ?" : ""} ORDER BY h.handover_id DESC LIMIT 20`,
+      req.body.staff_id ? [Number(req.body.staff_id)] : []
+    );
+    res.json({ today, staff, total: money(staff.reduce((t, s) => t + s.total, 0)), recent });
+  } catch (error) {
+    console.error("duesHeld error:", error);
+    res.status(500).json({ message: "Could not load the dues cash held by salespeople" });
+  }
+};
+
+// The office takes the money the salesperson collected from shops. What was typed as received is compared with what the
+// phone says; a short amount needs a reason and stays on record. Only payments up to the id the office saw are covered.
+exports.receiveDues = async (req, res) => {
+  const connection = await pool.getConnection();
+  try {
+    const staffId = Number(req.body.staff_id);
+    const upTo = Number(req.body.up_to_payment_id);
+    const adminId = req.body.userId || null;
+    const reason = String(req.body.reason || "").trim();
+    if (!staffId || !upTo) throw fail(400, "Choose a salesperson");
+    await ensureDuesHandovers();
+    await connection.beginTransaction();
+    await connection.query("SELECT user_id FROM users WHERE user_id = ? FOR UPDATE", [staffId]);
+    const held = (await heldPayments(connection, staffId)).filter((p) => p.payment_id <= upTo);
+    if (!held.length) throw fail(400, "Nothing is waiting to be received for this salesperson. Reload the page.");
+    const sum = (k) => money(held.reduce((t, p) => t + p[k], 0));
+    const exp = { cash: sum("cash"), upi: sum("upi"), card: sum("card") };
+    const got = req.body.received || {};
+    const pick = (v, fallback) => (v === undefined || v === null || v === "" ? fallback : Number(v));
+    const rec = { cash: pick(got.cash, exp.cash), upi: pick(got.upi, exp.upi), card: pick(got.card, exp.card) };
+    for (const k of Object.keys(rec)) {
+      if (!Number.isFinite(rec[k]) || rec[k] < 0) throw fail(400, "The received amounts must be zero or more");
+      rec[k] = money(rec[k]);
+    }
+    const expTotal = money(exp.cash + exp.upi + exp.card);
+    const recTotal = money(rec.cash + rec.upi + rec.card);
+    const difference = money(recTotal - expTotal);
+    if (Math.abs(difference) > 0.004 && reason.length < 3) throw fail(400, "The amount received is different from what was collected. Write the reason.");
+    const maxId = Math.max(...held.map((p) => p.payment_id));
+    const now = getISTTimestamp();
+    const [ins] = await connection.query(
+      `INSERT INTO app_dues_handovers (staff_id, up_to_payment_id, expected_cash, expected_upi, expected_card, received_cash, received_upi, received_card,
+                                       difference, payment_count, reason, created_by, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [staffId, maxId, exp.cash, exp.upi, exp.card, rec.cash, rec.upi, rec.card, difference, held.length, reason || null, adminId, now]
+    );
+    await connection.commit();
+    await logUserActivity({
+      req, user_id: adminId,
+      action: `DUES CASH RECEIVED from staff ${staffId}: Rs.${recTotal} of Rs.${expTotal} collected from shops (${held.length} payment(s))${difference ? `, difference Rs.${difference}. ${reason}` : ""}`.slice(0, 245),
+      reference_type: "app_dues_handover", reference_id: ins.insertId,
+    });
+    res.json({ message: difference < 0 ? `Received Rs. ${recTotal}. Rs. ${-difference} short is on record.` : `Received Rs. ${recTotal}.`, handover_id: ins.insertId, expected: expTotal, received: recTotal, difference });
+  } catch (error) {
+    await connection.rollback();
+    if (error.status) return res.status(error.status).json({ message: error.message });
+    console.error("receiveDues error:", error);
+    res.status(500).json({ message: "Could not record the dues cash" });
+  } finally {
+    connection.release();
+  }
+};
+
+// A wrong entry is undone; the payments are with the salesperson again.
+exports.undoReceiveDues = async (req, res) => {
+  try {
+    const id = Number(req.body.handover_id);
+    await ensureDuesHandovers();
+    const [r] = await pool.query("UPDATE app_dues_handovers SET undone = 1, undone_by = ?, undone_at = ? WHERE handover_id = ? AND undone = 0", [req.body.userId || null, getISTTimestamp(), id]);
+    if (!r.affectedRows) return res.status(400).json({ message: "This entry was not found or is already undone" });
+    await logUserActivity({ req, user_id: req.body.userId || null, action: `DUES CASH entry ${id} undone`, reference_type: "app_dues_handover", reference_id: id });
+    res.json({ message: "Undone. The money is shown as held by the salesperson again." });
+  } catch (error) {
+    console.error("undoReceiveDues error:", error);
+    res.status(500).json({ message: "Could not undo" });
   }
 };

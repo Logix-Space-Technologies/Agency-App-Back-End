@@ -56,5 +56,8 @@ router.post("/settlement/allocate", d.topUpAllocation);
 router.post("/settlement/list", d.listSettlements);
 router.post("/settlement/detail", d.settlementDetail);
 router.post("/settlement/undo", d.undoDay);
+router.post("/settlement/dues-held", d.duesHeld);
+router.post("/settlement/dues-receive", d.receiveDues);
+router.post("/settlement/dues-receive-undo", d.undoReceiveDues);
 
 module.exports = router;
