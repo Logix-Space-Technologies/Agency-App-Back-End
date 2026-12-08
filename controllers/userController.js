@@ -892,6 +892,12 @@ exports.getLogDetails = async (req, res) => {
         return res.json({ success: true, type: "expense_voucher", data: rows[0] });
       }
 
+      case "sale_edit": {
+        const detail = await require("./adminSaleEditController").logDetail(reference_id);
+        if (!detail) return res.json({ success: true, type: null });
+        return res.json({ success: true, type: "sale_edit", data: detail });
+      }
+
       case "sale_item": {
         const [saleRows] = await pool.query(
           `SELECT sale_tracking_id FROM sales WHERE sale_id = ?`,

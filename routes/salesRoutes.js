@@ -23,6 +23,8 @@ router.post('/credit-staff', require('../controllers/salesController').fetchCred
 router.post('/inc-credit', incCredit);
 router.post('/updateExpenses', updateSaleExpenses);
 router.post('/updateSaleItem', updateSaleItem);
+router.post('/admin-edit/load', require('../controllers/adminSaleEditController').load);
+router.post('/admin-edit/save', require('../controllers/adminSaleEditController').save);
 router.post('/cashReport', cashReport);
 router.post('/fetchDailyDataForPrint', fetchDailyDataForPrint);
 router.post('/fetchFinalSaleListBySearchValue', fetchFinalSaleListBySearchValue);
