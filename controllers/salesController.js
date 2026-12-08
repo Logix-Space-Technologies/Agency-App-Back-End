@@ -814,7 +814,13 @@ exports.fetchCreditStaff = async (req, res) => {
     const [people] = ids.length ? await pool.query("SELECT user_id, name FROM users WHERE user_id IN (?)", [ids]) : [[]];
     const nameOf = new Map(people.map((u) => [u.user_id, u.name]));
     const shopRows = shopBills.map((r) => ({ staff_id: r.staff_id, name: nameOf.get(r.staff_id), date: r.ymd, credit: r.owed, shop: true }));
-    const matching = [...marketing, ...appDays, ...shopRows.filter((r) => r.name)]
+    // Money taken from shops and not yet given to the office stays in the total (the shop's credit dropped when it paid).
+    const held = await require("./appWaiveController").heldCash(pool, null);
+    const heldIds = [...new Set(held.payments.map((p) => p.staff_id))];
+    const [heldPeople] = heldIds.length ? await pool.query("SELECT user_id, name FROM users WHERE user_id IN (?)", [heldIds]) : [[]];
+    const heldName = new Map(heldPeople.map((u) => [u.user_id, u.name]));
+    const heldRows = held.payments.map((p) => ({ staff_id: p.staff_id, name: heldName.get(p.staff_id), date: p.paid_date, credit: p.total, held: true }));
+    const matching = [...marketing, ...appDays, ...shopRows.filter((r) => r.name), ...heldRows.filter((r) => r.name)]
       .map((r) => ({ ...r, credit: Number(r.credit) }))
       .filter((r) => Math.abs(r.credit) > 0.004 && (!q || String(r.name || "").toLowerCase().includes(q)));
 
@@ -838,11 +844,12 @@ exports.fetchCreditStaff = async (req, res) => {
 
     const byStaff = new Map();
     for (const r of inRange) {
-      if (!byStaff.has(r.staff_id)) byStaff.set(r.staff_id, { staff_id: r.staff_id, name: r.name, bills: 0, due: 0, oldest: r.date, latest: r.date, app_days: 0, app_short: 0, shop_credit: 0 });
+      if (!byStaff.has(r.staff_id)) byStaff.set(r.staff_id, { staff_id: r.staff_id, name: r.name, bills: 0, due: 0, oldest: r.date, latest: r.date, app_days: 0, app_short: 0, shop_credit: 0, held: 0 });
       const s = byStaff.get(r.staff_id);
       s.bills += 1; s.due += r.credit;
       if (r.app) { s.app_days += 1; s.app_short += r.shortage || 0; }
       if (r.shop) s.shop_credit += r.credit;
+      if (r.held) s.held += r.credit;
       if (r.date < s.oldest) s.oldest = r.date;
       if (r.date > s.latest) s.latest = r.date;
     }
@@ -852,11 +859,11 @@ exports.fetchCreditStaff = async (req, res) => {
       const [users] = await pool.query("SELECT user_id, name FROM users WHERE user_id IN (?)", [cleared]);
       for (const u of users) {
         if (q && !String(u.name || "").toLowerCase().includes(q)) continue;
-        byStaff.set(u.user_id, { staff_id: u.user_id, name: u.name, bills: 0, due: 0, oldest: null, latest: null, app_days: 0, app_short: 0, shop_credit: 0 });
+        byStaff.set(u.user_id, { staff_id: u.user_id, name: u.name, bills: 0, due: 0, oldest: null, latest: null, app_days: 0, app_short: 0, shop_credit: 0, held: 0 });
       }
     }
     const list = [...byStaff.values()]
-      .map((s) => ({ ...s, due: money(s.due), app_short: money(s.app_short), shop_credit: money(s.shop_credit) }))
+      .map((s) => ({ ...s, due: money(s.due), app_short: money(s.app_short), shop_credit: money(s.shop_credit), held: money(s.held) }))
       .sort((a, b) => (asc ? a.due - b.due : b.due - a.due) || String(a.name).localeCompare(String(b.name)));
 
     const owingList = list.filter((s) => s.due > 0.004);
@@ -1098,7 +1105,9 @@ GROUP BY
     const shop = await require("./appWaiveController").shopCredit(pool, Number(marketing_staff_id), inRange);
     info.Shops = shop.shops.map(({ staff_id, ...s }) => s);
     info.ShopCredit = shop.total;
-    info.TotalCredit = Math.round((info.Credit + info.ShopCredit) * 100) / 100 || 0;
+    // Taken from shops, not yet given to the office: the total does not drop when the shop pays the salesperson.
+    info.HeldCash = (await require("./appWaiveController").heldCash(pool, Number(marketing_staff_id), inRange)).total;
+    info.TotalCredit = Math.round((info.Credit + info.ShopCredit + info.HeldCash) * 100) / 100 || 0;
     // Everything waived off for the period, also on days and bills that are cleared and no longer listed.
     info.TotalWaived = 0;
     try {
