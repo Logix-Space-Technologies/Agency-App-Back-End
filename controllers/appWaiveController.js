@@ -3,6 +3,18 @@ const { openCreditInvoices } = require("../utils/appDues");
 const { ensureWaiveTable, waivedShortByDay, officeCreditOfDay, creditStaffIds } = require("../utils/appWaive");
 const { logUserActivity } = require("../utils/logUserActivity");
 const { getISTTimestamp } = require("../utils/dateUtils");
+const { ensureTable: ensureDuesHandovers, heldPayments } = require("../utils/appDuesHeld");
+
+// Money a salesperson took from shops and has not given to the office yet. The shop's credit drops when the shop pays
+// the salesperson, but what he owes the office does not: it moves here and stays until the office receives it.
+const heldCash = async (db, staffId = null, onDay = null) => {
+  await ensureDuesHandovers();
+  const rows = (await heldPayments(db, staffId)).filter((p) => !onDay || onDay(p.paid_date));
+  const byStaff = new Map();
+  for (const p of rows) byStaff.set(p.staff_id, money((byStaff.get(p.staff_id) || 0) + p.total));
+  return { total: money(rows.reduce((t, p) => t + p.total, 0)), byStaff, payments: rows };
+};
+exports.heldCash = heldCash;
 
 const money = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const text = (v, max) => (v === undefined || v === null ? null : String(v).trim().slice(0, max) || null);
@@ -278,13 +290,14 @@ exports.myCredits = async (req, res) => {
 // Every salesperson with credit records: owing, cleared (zero) or paid extra (below zero).
 exports.overview = async (req, res) => {
   try {
-    const [shop, short, extra] = await Promise.all([shopCredit(pool, null), shortages(pool, null), extraPaid(pool, null)]);
+    const [shop, short, extra, held] = await Promise.all([shopCredit(pool, null), shortages(pool, null), extraPaid(pool, null), heldCash(pool, null)]);
     const rows = new Map();
     const row = (id) => {
-      if (!rows.has(id)) rows.set(id, { staff_id: id, shop_credit: 0, cash_short: 0, stock_charged: 0, marketing_credit: 0 });
+      if (!rows.has(id)) rows.set(id, { staff_id: id, shop_credit: 0, held: 0, cash_short: 0, stock_charged: 0, marketing_credit: 0 });
       return rows.get(id);
     };
     for (const r of shop.open) row(r.staff_id).shop_credit = money(row(r.staff_id).shop_credit + Number(r.owed));
+    for (const [id, amt] of held.byStaff) row(id).held = amt;
     for (const s of short) if (s.owed > 0.004) row(s.staff_id)[s.kind] = money(row(s.staff_id)[s.kind] + s.owed);
     for (const id of await creditStaffIds(pool)) row(id);
     const names = await staffNames(pool, [...rows.keys()]);
@@ -292,14 +305,14 @@ exports.overview = async (req, res) => {
       .map((r) => {
         const excess = extra[r.staff_id] || 0;
         const pending = money(r.cash_short + r.stock_charged + r.marketing_credit - excess); // below zero: paid extra
-        return { ...r, name: names[r.staff_id] || `Staff ${r.staff_id}`, excess, pending, total: money(r.shop_credit + pending) };
+        return { ...r, name: names[r.staff_id] || `Staff ${r.staff_id}`, excess, pending, total: money(r.shop_credit + r.held + pending) };
       })
       .sort((a, b) => b.total - a.total || b.pending - a.pending);
     const [[{ n }]] = await pool.query("SELECT COUNT(DISTINCT batch_id) AS n FROM app_waive_offs WHERE reversed = 0");
     res.json({
       staff,
       totals: {
-        shop_credit: money(staff.reduce((t, r) => t + r.shop_credit, 0)), cash_short: money(staff.reduce((t, r) => t + r.cash_short, 0)),
+        shop_credit: money(staff.reduce((t, r) => t + r.shop_credit, 0)), held: money(staff.reduce((t, r) => t + r.held, 0)), cash_short: money(staff.reduce((t, r) => t + r.cash_short, 0)),
         stock_charged: money(staff.reduce((t, r) => t + r.stock_charged, 0)), marketing_credit: money(staff.reduce((t, r) => t + r.marketing_credit, 0)), pending: money(staff.reduce((t, r) => t + Math.max(0, r.pending), 0)), total: money(staff.reduce((t, r) => t + Math.max(0, r.total), 0)),
       },
       waive_offs: Number(n),
@@ -314,12 +327,13 @@ exports.staffCredits = async (req, res) => {
   try {
     const staffId = Number(req.body.staff_id);
     if (!staffId) return res.status(400).json({ message: "Choose a salesperson" });
-    const [shop, due, history, names] = await Promise.all([
-      shopCredit(pool, staffId), officeDue(pool, staffId), historyRows(pool, { staffId, limit: 100 }), staffNames(pool, [staffId]),
+    const [shop, due, history, names, held] = await Promise.all([
+      shopCredit(pool, staffId), officeDue(pool, staffId), historyRows(pool, { staffId, limit: 100 }), staffNames(pool, [staffId]), heldCash(pool, staffId),
     ]);
     res.json({
       staff: { staff_id: staffId, name: names[staffId] || `Staff ${staffId}` },
-      total: money(due.gross - due.excess + shop.total), // the whole credit; below zero: paid extra
+      total: money(due.gross - due.excess + shop.total + held.total), // the whole credit; below zero: paid extra
+      held: { total: held.total, payments: held.payments },
       shop_credit: { total: shop.total, shops: shop.shops.map(({ staff_id, ...s }) => s) },
       short: { total: due.net, balance: money(due.gross - due.excess), gross: due.gross, excess: due.excess, items: due.items },
       history,
