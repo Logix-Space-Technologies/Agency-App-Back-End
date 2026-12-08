@@ -1,4 +1,5 @@
 const pool = require("../config/db");
+const { getISTDate } = require("./dateUtils");
 
 // Money a salesperson took from shops (old dues, "collect dues" on the phone) that the office has not received yet.
 //
@@ -28,9 +29,22 @@ const CREATE_SQL = `CREATE TABLE IF NOT EXISTS app_dues_handovers (
   KEY idx_dues_handover_staff (staff_id, undone)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`;
 
+// History is not counted: payments taken before the day this started were handled by the old way (the day settlements), and
+// there is no record to tell which of them were handed over. The cut-off is saved once, on the first run: every payment made
+// before that day is history; from that day on, money taken from shops is tracked here.
+const META_SQL = `CREATE TABLE IF NOT EXISTS app_dues_meta (k VARCHAR(40) NOT NULL, v VARCHAR(60) NOT NULL, PRIMARY KEY (k)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`;
 let ready = null;
 const ensureTable = () => {
-  if (!ready) ready = pool.query(CREATE_SQL).catch((e) => { ready = null; throw e; });
+  if (!ready) {
+    ready = (async () => {
+      await pool.query(CREATE_SQL);
+      await pool.query(META_SQL);
+      await pool.query(
+        "INSERT IGNORE INTO app_dues_meta (k, v) SELECT 'baseline_payment_id', COALESCE(MAX(payment_id), 0) FROM app_payments WHERE created_at < ?",
+        [`${getISTDate()} 00:00:00`]
+      );
+    })().catch((e) => { ready = null; throw e; });
+  }
   return ready;
 };
 
@@ -52,7 +66,8 @@ const heldPayments = async (db, staffId = null) => {
             DATE_FORMAT(p.created_at, '%H:%i') AS paid_time, p.cash_amount, p.upi_amount, p.card_amount, p.total_amount
      FROM app_payments p LEFT JOIN app_shops s ON s.shop_id = p.shop_id
      WHERE ${staffId ? "p.staff_id = ? AND" : ""}
-       p.payment_id > COALESCE((SELECT MAX(h.up_to_payment_id) FROM app_dues_handovers h WHERE h.staff_id = p.staff_id AND h.undone = 0), 0)
+       p.payment_id > COALESCE((SELECT CAST(m.v AS UNSIGNED) FROM app_dues_meta m WHERE m.k = 'baseline_payment_id'), 0)
+       AND p.payment_id > COALESCE((SELECT MAX(h.up_to_payment_id) FROM app_dues_handovers h WHERE h.staff_id = p.staff_id AND h.undone = 0), 0)
        AND NOT EXISTS (
          SELECT 1 FROM app_day_settlements d
          WHERE d.staff_id = p.staff_id AND d.settle_date = DATE(p.created_at) AND d.invoice_count > 0 AND d.settled_at >= p.created_at)
