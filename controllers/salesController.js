@@ -617,7 +617,11 @@ GROUP BY
 exports.fetchCreditCustomers = async (req, res) => {
   try {
     const q = String(req.body.q || "").trim().slice(0, 100);
-    const sort = req.body.sort === "due_asc" ? "ASC" : "DESC";
+    // extra: list the customers who paid MORE than they owe (their credit is below zero), most overpaid first,
+    // so a wrongly entered payment can be found and corrected.
+    const extra = req.body.extra === true;
+    const sort = extra ? (req.body.sort === "due_asc" ? "DESC" : "ASC") : req.body.sort === "due_asc" ? "ASC" : "DESC";
+    const OWES = extra ? "< -0.004" : "> 0.004";
     const limit = Math.min(Math.max(Number(req.body.limit) || 15, 1), 100);
     const page = Math.max(Number(req.body.page) || 1, 1);
     const offset = (page - 1) * limit;
@@ -653,7 +657,7 @@ exports.fetchCreditCustomers = async (req, res) => {
       `SELECT ${periodSums.map(([k]) => `COALESCE(SUM(CASE WHEN DATE(fs.DateofTransaction) BETWEEN ? AND ? THEN ${CREDIT} END), 0) AS ${k}_amount,
               COALESCE(SUM(DATE(fs.DateofTransaction) BETWEEN ? AND ?), 0) AS ${k}_bills`).join(",\n              ")}
        ${FROM}
-       JOIN (SELECT fs.UserId AS owing_id ${FROM} WHERE ${where} GROUP BY fs.UserId HAVING SUM(${CREDIT}) > 0.004) ow ON ow.owing_id = fs.UserId
+       JOIN (SELECT fs.UserId AS owing_id ${FROM} WHERE ${where} GROUP BY fs.UserId HAVING SUM(${CREDIT}) ${OWES}) ow ON ow.owing_id = fs.UserId
        WHERE ${where}`,
       [...periodSums.flatMap(([, r]) => [r[0], r[1], r[0], r[1]]), ...params, ...params]
     );
@@ -666,7 +670,7 @@ exports.fetchCreditCustomers = async (req, res) => {
               DATE_FORMAT(MIN(fs.DateofTransaction), '%Y-%m-%d') AS oldest, DATE_FORMAT(MAX(fs.DateofTransaction), '%Y-%m-%d') AS latest
        ${FROM} WHERE ${rangeWhere}
        GROUP BY fs.UserId, c.Name, c.Place, c.Mobile
-       HAVING SUM(${CREDIT}) > 0.004`;
+       HAVING SUM(${CREDIT}) ${OWES}`;
     const [[all]] = await pool.query(
       `SELECT COALESCE(SUM(t.due), 0) AS outstanding, COALESCE(SUM(t.bills), 0) AS bills, COUNT(*) AS customers FROM (${OWING}) t`,
       rangeParams
