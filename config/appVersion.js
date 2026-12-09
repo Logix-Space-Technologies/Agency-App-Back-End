@@ -3,5 +3,5 @@
 // APP_LATEST_BUILD / APP_LATEST_VERSION in the environment override them without a code change.
 module.exports = {
   version: process.env.APP_LATEST_VERSION || "1.0.48",
-  build: Number(process.env.APP_LATEST_BUILD) || 48,
+  build: Number(process.env.APP_LATEST_BUILD) || 49,
 };
