@@ -112,7 +112,7 @@ const badRequest = (message) => Object.assign(new Error(message), { status: 400 
 // Takes money from a shop and spreads it over its unpaid invoices, oldest first.
 // Must run inside a transaction. Allocations on invoices already booked in the office system are
 // posted straight away; the rest are posted when the invoice is settled.
-const collectDues = async (conn, { shopId, staffId, payment, withInvoiceId = null, clientUuid = null }) => {
+const collectDues = async (conn, { shopId, staffId, payment, withInvoiceId = null, clientUuid = null, allowExcess = false }) => {
   const cash = money(payment.cash), upi = money(payment.upi), card = money(payment.card);
   if (cash < 0 || upi < 0 || card < 0) throw badRequest("Payment cannot be negative");
   const total = money(cash + upi + card);
@@ -122,10 +122,27 @@ const collectDues = async (conn, { shopId, staffId, payment, withInvoiceId = nul
   await conn.query("SELECT app_invoice_id FROM app_invoices WHERE shop_id = ? FOR UPDATE", [shopId]);
   const open = await outstandingInvoices(conn, shopId, withInvoiceId || 0);
   const dues = money(open.reduce((t, o) => t + o.outstanding, 0));
+  // More than the shop owes is refused unless the phone sent allow_excess, which it does only after the salesperson
+  // has seen the warning and chosen to continue. The extra goes onto the shop's latest bill, which then shows as overpaid,
+  // exactly like the same choice in the office web page.
+  let excessTarget = null;
   if (total > dues + 0.005) {
-    throw badRequest(dues > 0
-      ? `This shop owes only Rs. ${dues.toFixed(2)}. Reduce the old dues amount.`
-      : "This shop has no old dues to collect.");
+    if (!allowExcess) {
+      throw badRequest(dues > 0
+        ? `This shop owes only Rs. ${dues.toFixed(2)}. Reduce the old dues amount.`
+        : "This shop has no old dues to collect.");
+    }
+    if (open.length) excessTarget = open[open.length - 1];
+    else {
+      const [latest] = await conn.query(
+        `SELECT i.app_invoice_id, i.invoice_no, i.status FROM app_invoices i
+         WHERE i.shop_id = ? AND i.status <> 'rejected' AND NOT ${deletedByAdmin("i")}
+         ORDER BY i.invoice_date DESC, i.app_invoice_id DESC LIMIT 1`,
+        [shopId]
+      );
+      if (!latest[0]) throw badRequest("This shop has no bill to put the extra amount on.");
+      excessTarget = latest[0];
+    }
   }
 
   const now = getISTTimestamp();
@@ -165,6 +182,20 @@ const collectDues = async (conn, { shopId, staffId, payment, withInvoiceId = nul
       if (t[0] && t[0].final_sale_tracking_id) await postAllocation(conn, allocation, t[0].final_sale_tracking_id);
     }
     allocations.push({ invoice_id: inv.app_invoice_id, invoice_no: inv.invoice_no, amount });
+  }
+  if (excessTarget && left > 0.004) {
+    const [res] = await conn.query(
+      `INSERT INTO app_payment_allocations (payment_id, invoice_id, amount, cash_amount, upi_amount, card_amount, posted, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?)`,
+      [paid.insertId, excessTarget.app_invoice_id, left, pool.cash, pool.upi, pool.card, now]
+    );
+    const allocation = { allocation_id: res.insertId, amount: left, cash_amount: pool.cash, upi_amount: pool.upi, card_amount: pool.card, created_at_text: now };
+    if (excessTarget.status === "settled") {
+      const [t] = await conn.query("SELECT final_sale_tracking_id FROM app_invoices WHERE app_invoice_id = ?", [excessTarget.app_invoice_id]);
+      if (t[0] && t[0].final_sale_tracking_id) await postAllocation(conn, allocation, t[0].final_sale_tracking_id);
+    }
+    allocations.push({ invoice_id: excessTarget.app_invoice_id, invoice_no: excessTarget.invoice_no, amount: left, excess: true });
+    left = 0;
   }
   return { payment_id: paid.insertId, total, allocations };
 };

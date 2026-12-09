@@ -402,7 +402,7 @@ const loadInvoice = async (invoiceId, staffId) => {
 exports.createInvoice = async (req, res) => {
   const staffId = req.staff.user_id;
   try {
-    const { client_uuid, shop_id, items, payment = {}, dues_payment = {}, notes, latitude, longitude } = req.body;
+    const { client_uuid, shop_id, items, payment = {}, dues_payment = {}, allow_excess_dues, notes, latitude, longitude } = req.body;
 
     if (client_uuid) {
       const [dup] = await pool.query(
@@ -524,7 +524,7 @@ exports.createInvoice = async (req, res) => {
           }
           // Extra money from the shop for its older bills, taken with this one.
           await collectDues(connection, {
-            shopId: shop.shop_id, staffId, payment: dues_payment, withInvoiceId: inserted.insertId, clientUuid: null,
+            shopId: shop.shop_id, staffId, payment: dues_payment, withInvoiceId: inserted.insertId, clientUuid: null, allowExcess: allow_excess_dues === true,
           });
           await connection.commit();
           invoiceId = inserted.insertId;
@@ -790,7 +790,7 @@ exports.collectShopDues = async (req, res) => {
   try {
     const shop = await shopOnMyRoutes(req.staff.user_id, Number(req.params.id));
     if (!shop) return res.status(403).json({ message: "This shop is not on your routes" });
-    const { client_uuid, payment = {} } = req.body;
+    const { client_uuid, payment = {}, allow_excess } = req.body;
 
     if (client_uuid) {
       const [dup] = await connection.query("SELECT payment_id FROM app_payments WHERE client_uuid = ?", [client_uuid]);
@@ -798,7 +798,7 @@ exports.collectShopDues = async (req, res) => {
     }
     await connection.beginTransaction();
     const result = await collectDues(connection, {
-      shopId: shop.shop_id, staffId: req.staff.user_id, payment, withInvoiceId: null, clientUuid: client_uuid || null,
+      shopId: shop.shop_id, staffId: req.staff.user_id, payment, withInvoiceId: null, clientUuid: client_uuid || null, allowExcess: allow_excess === true,
     });
     if (result.total <= 0) {
       await connection.rollback();
