@@ -10,6 +10,7 @@ const { assertFreeStock } = require("../utils/stockGuard");
 const { coverWaitingRequests } = require("../utils/appCover");
 const { ensureTable: ensureDuesHandovers, coveredUpTo, heldPayments } = require("../utils/appDuesHeld");
 const { versionsFor } = require("../utils/appVersionSeen");
+const { editPendingInvoice } = require("../utils/appInvoiceEdit");
 ensureDuesHandovers().catch(() => {});
 
 const isDate = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ""));
@@ -393,6 +394,103 @@ exports.topUpAllocation = async (req, res) => {
     if (error.status) return res.status(error.status).json({ message: error.message });
     console.error("topUpAllocation error:", error);
     res.status(500).json({ message: "Could not add the allocation" });
+  } finally {
+    connection.release();
+  }
+};
+
+// Takes an item that was NOT allocated to the salesperson (billed by mistake, or no stock behind it) off every waiting bill of the day.
+// Each bill's total drops by the removed lines; the drop comes off the credit first, then off cash, UPI and card (money the shop
+// paid for something it did not get). A bill left with nothing is rejected. With dry_run it only reports what would change.
+exports.removeUnallocatedItem = async (req, res) => {
+  const connection = await pool.getConnection();
+  try {
+    const staffId = Number(req.body.staff_id);
+    const productId = Number(req.body.product_id);
+    const date = req.body.date;
+    const adminId = req.body.userId || null;
+    const dryRun = req.body.dry_run === true;
+    const reason = String(req.body.reason || "").trim().slice(0, 300) || "Item not allocated, removed at settlement";
+    if (!staffId || !productId || !isDate(date)) throw fail(400, "Choose a salesperson, a date and an item");
+    await connection.beginTransaction();
+    const day = await loadDay(connection, staffId, date, true);
+    const prod = day.products.find((p) => p.product_id === productId);
+    if (!prod || !prod.not_allocated) throw fail(400, "Only an item that was not allocated can be removed here. Refresh the page.");
+
+    const [lines] = await connection.query(
+      `SELECT it.item_id, it.app_invoice_id, it.quantity, it.line_total
+       FROM app_invoice_items it JOIN app_invoices i ON i.app_invoice_id = it.app_invoice_id
+       WHERE i.staff_id = ? AND i.invoice_date = ? AND i.status = 'pending' AND it.product_id = ?`,
+      [staffId, date, productId]
+    );
+    const byInvoice = new Map();
+    for (const l of lines) {
+      const e = byInvoice.get(l.app_invoice_id) || { qty: 0, amount: 0 };
+      e.qty += Number(l.quantity); e.amount = money(e.amount + Number(l.line_total));
+      byInvoice.set(l.app_invoice_id, e);
+    }
+    if (!byInvoice.size) throw fail(400, "That item is not on any waiting bill.");
+
+    const plan = [];
+    for (const inv of day.invoices) {
+      const e = byInvoice.get(inv.app_invoice_id);
+      if (!e) continue;
+      const [items] = await connection.query("SELECT product_id, quantity, sold_price FROM app_invoice_items WHERE app_invoice_id = ?", [inv.app_invoice_id]);
+      const keep = items.filter((x) => Number(x.product_id) !== productId);
+      const oldTotal = money(inv.total_amount);
+      const newTotal = money(oldTotal - e.amount);
+      // Money taken for the removed lines: the unpaid part goes first, then cash, UPI and card in that order.
+      let cut = money(Math.max(0, e.amount - Math.max(0, Number(inv.credit_amount))));
+      const pay = { cash: Number(inv.cash_amount), upi: Number(inv.upi_amount), card: Number(inv.card_amount) };
+      for (const k of ["cash", "upi", "card"]) { const t = Math.min(pay[k], cut); pay[k] = money(pay[k] - t); cut = money(cut - t); }
+      plan.push({
+        app_invoice_id: inv.app_invoice_id, invoice_no: inv.invoice_no, shop_name: inv.shop_name, quantity: e.qty, amount: e.amount,
+        old_total: oldTotal, new_total: newTotal, old_credit: money(inv.credit_amount), new_credit: money(newTotal - pay.cash - pay.upi - pay.card),
+        refund: money(Number(inv.cash_amount) + Number(inv.upi_amount) + Number(inv.card_amount) - pay.cash - pay.upi - pay.card),
+        reject: keep.length === 0, keep, pay,
+      });
+    }
+    const outPlan = plan.map(({ keep, pay, ...rest }) => rest);
+    if (dryRun) {
+      await connection.rollback();
+      return res.json({ product_name: prod.product_name, plan: outPlan });
+    }
+
+    for (const b of plan) {
+      if (b.reject) {
+        const [[{ later }]] = await connection.query("SELECT COALESCE(SUM(amount), 0) AS later FROM app_payment_allocations WHERE invoice_id = ?", [b.app_invoice_id]);
+        if (Number(later) > 0) throw fail(400, `Bill ${b.invoice_no} has only this item, and Rs. ${money(later)} was collected against it later. Cancel that collection first.`);
+        await connection.query(
+          "UPDATE app_invoices SET status = 'rejected', reject_reason = ?, settled_by = ?, settled_at = ? WHERE app_invoice_id = ? AND status = 'pending'",
+          [`${prod.product_name} not allocated: bill had only this item (${reason})`.slice(0, 500), adminId, getISTTimestamp(), b.app_invoice_id]
+        );
+      } else {
+        try {
+          await editPendingInvoice(connection, {
+            invoiceId: b.app_invoice_id,
+            items: b.keep.map((x) => ({ product_id: x.product_id, quantity: x.quantity, price: x.sold_price, free: Number(x.sold_price) === 0 })),
+            payment: b.pay,
+          });
+        } catch (e) {
+          if (e.status) throw fail(e.status, `Bill ${b.invoice_no}: ${e.message}`);
+          throw e;
+        }
+      }
+    }
+    await connection.commit();
+    const text = plan.map((b) => `${b.invoice_no} ${b.reject ? "rejected" : `${b.old_total}→${b.new_total}`}`).join(", ");
+    await logUserActivity({
+      req, user_id: adminId,
+      action: `Not-allocated item removed at settlement: ${prod.product_name} (staff ${staffId}, ${date}). ${text}. ${reason}`.slice(0, 480),
+      reference_type: "app_settlement_item_removed", reference_id: `${staffId}|${date}|${productId}`,
+    });
+    const removed = money(plan.reduce((t, b) => t + b.amount, 0));
+    res.json({ message: `${prod.product_name} removed from ${plan.length} bill(s), Rs. ${removed} less in today's sale.`, plan: outPlan });
+  } catch (error) {
+    await connection.rollback();
+    if (error.status) return res.status(error.status).json({ message: error.message });
+    console.error("removeUnallocatedItem error:", error);
+    res.status(500).json({ message: "Could not remove the item" });
   } finally {
     connection.release();
   }
