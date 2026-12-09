@@ -25,6 +25,8 @@ router.post('/updateExpenses', updateSaleExpenses);
 router.post('/updateSaleItem', updateSaleItem);
 router.post('/admin-edit/load', require('../controllers/adminSaleEditController').load);
 router.post('/admin-edit/save', require('../controllers/adminSaleEditController').save);
+router.post('/admin-payment/load', require('../controllers/adminPaymentCorrectController').load);
+router.post('/admin-payment/save', require('../controllers/adminPaymentCorrectController').save);
 router.post('/cashReport', cashReport);
 router.post('/fetchDailyDataForPrint', fetchDailyDataForPrint);
 router.post('/fetchFinalSaleListBySearchValue', fetchFinalSaleListBySearchValue);
