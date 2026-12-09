@@ -205,15 +205,26 @@ exports.expectedHandover = expectedHandover;
 // Shops that still owe this salesperson money for bills made before [date]: what is still unpaid on those
 // bills, shop by shop (the salesperson's to collect).
 const pendingOldDues = async (db, staffId, date) => {
+  // Only bills with credit can still be owed, and only this salesperson's payments matter, so the sum of what was collected
+  // is limited to them (the full table was being added up on every open).
   const [rows] = await db.query(
     `SELECT s.shop_name, COUNT(*) AS bills, DATE_FORMAT(MIN(i.invoice_date), '%Y-%m-%d') AS oldest,
             SUM(${OUTSTANDING_SQL}) AS due
-     FROM app_invoices i ${COLLECTED_JOIN}
+     FROM app_invoices i
+     LEFT JOIN (
+       SELECT invoice_id, SUM(amount) AS collected FROM (
+         SELECT a.invoice_id, a.amount FROM app_payment_allocations a JOIN app_invoices x ON x.app_invoice_id = a.invoice_id
+           WHERE x.staff_id = ? AND x.credit_amount > 0
+         UNION ALL
+         SELECT w.invoice_id, w.amount FROM app_waive_offs w JOIN app_invoices x ON x.app_invoice_id = w.invoice_id
+           WHERE w.kind = 'shop_dues' AND w.reversed = 0 AND x.staff_id = ? AND x.credit_amount > 0
+       ) cx GROUP BY invoice_id
+     ) c ON c.invoice_id = i.app_invoice_id
      JOIN app_shops s ON s.shop_id = i.shop_id
-     WHERE i.staff_id = ? AND i.invoice_date < ? AND i.status <> 'rejected' AND NOT ${deletedByAdmin("i")}
+     WHERE i.staff_id = ? AND i.invoice_date < ? AND i.status <> 'rejected' AND i.credit_amount > 0.004 AND NOT ${deletedByAdmin("i")}
        AND ${OUTSTANDING_SQL} > 0.004
      GROUP BY s.shop_id, s.shop_name ORDER BY due DESC`,
-    [staffId, date]
+    [staffId, staffId, staffId, date]
   );
   const list = rows.map((r) => ({ shop_name: r.shop_name, bills: Number(r.bills), oldest: r.oldest, due: money(r.due) }));
   return { rows: list, total: money(list.reduce((t, r) => t + r.due, 0)) };
@@ -338,15 +349,22 @@ exports.previewDay = async (req, res) => {
     const [staff] = await pool.query("SELECT user_id, name FROM users WHERE user_id = ?", [staffId]);
     if (!staff[0]) return res.status(404).json({ message: "Salesperson not found" });
     const day = await loadDay(pool, staffId, date);
-    const reported = await reportedDamage(pool, staffId, date);
+    // The rest only needs the day's totals and invoice ids, so it is read all at once instead of one after the other.
+    const [reported, handover, info, versions, oldDues, pendingOld, routes] = await Promise.all([
+      reportedDamage(pool, staffId, date),
+      expectedHandover(pool, staffId, date, day.totals),
+      dayInfo(pool, staffId, date),
+      versionsFor(pool, [staffId]),
+      oldDuesList(pool, staffId, date),
+      pendingOldDues(pool, staffId, date),
+      routeInfo(pool, staffId, date, day.invoices.map((i) => i.app_invoice_id)),
+    ]);
     day.products = day.products.map((p) => ({ ...p, reported_damage: reported[p.product_id] || 0 }));
-    const handover = await expectedHandover(pool, staffId, date, day.totals);
-    const info = await dayInfo(pool, staffId, date);
     // Fuel already counted in an earlier settlement of the same day is not offered again.
     info.fuel = info.fuel.filter((f) => !f.settlement_id);
     info.fuel_total = money(info.fuel.reduce((t, f) => t + f.amount, 0));
-    const appVersion = (await versionsFor(pool, [staffId])).get(staffId) || null;
-    res.json({ staff: staff[0], date, ...day, handover, app_version: appVersion, old_dues_list: await oldDuesList(pool, staffId, date), pending_old_dues: await pendingOldDues(pool, staffId, date), vehicle: info, route_info: await routeInfo(pool, staffId, date, day.invoices.map((i) => i.app_invoice_id)) });
+    const appVersion = versions.get(staffId) || null;
+    res.json({ staff: staff[0], date, ...day, handover, app_version: appVersion, old_dues_list: oldDues, pending_old_dues: pendingOld, vehicle: info, route_info: routes });
   } catch (error) {
     console.error("previewDay error:", error);
     res.status(500).json({ message: "Could not load the day" });
