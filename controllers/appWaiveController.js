@@ -157,13 +157,13 @@ const extraPaidItems = async (db, staffId) => {
   }
   const credit = "((fs.TotalAmount - (COALESCE(fs.FuelExpenses, 0) + COALESCE(fs.VehcileServiceExpenses, 0) + COALESCE(fs.OtherExpenses, 0))) - fs.AmountPaid)";
   const [bills] = await db.query(
-    `SELECT fs.UserId AS staff_id, fs.invoiceNumber, DATE_FORMAT(fs.DateofTransaction, '%Y-%m-%d') AS date, -${credit} AS amt FROM final_sale fs
+    `SELECT fs.UserId AS staff_id, fs.invoiceNumber, fs.sale_tracking_Id AS tracking, DATE_FORMAT(fs.DateofTransaction, '%Y-%m-%d') AS date, -${credit} AS amt FROM final_sale fs
      JOIN (SELECT sale_tracking_Id, MIN(sale_type) AS sale_type FROM sales GROUP BY sale_tracking_Id) s
        ON fs.sale_tracking_Id = s.sale_tracking_Id AND s.sale_type = 'marketing'
      WHERE fs.isActive = 1 ${staffId ? "AND fs.UserId = ?" : ""} AND ${credit} < -0.004`,
     staffId ? [staffId] : []
   );
-  for (const b of bills) items.push({ staff_id: b.staff_id, kind: "bill", settlement_id: null, date: b.date, amount: money(b.amt), invoice_no: b.invoiceNumber || null });
+  for (const b of bills) items.push({ staff_id: b.staff_id, kind: "bill", settlement_id: null, tracking: b.tracking, date: b.date, amount: money(b.amt), invoice_no: b.invoiceNumber || null });
   return items;
 };
 
@@ -564,6 +564,7 @@ exports.reverse = async (req, res) => {
 exports.officeDue = officeDue;
 exports.allShortages = (db) => shortages(db, null);
 exports.allExtraPaid = (db) => extraPaid(db, null);
+exports.allExtraPaidItems = (db) => extraPaidItems(db, null);
 exports.markPaid = markPaid;
 exports.shortages = shortages;
 exports.shopCredit = shopCredit;
