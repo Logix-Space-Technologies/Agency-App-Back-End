@@ -22,6 +22,7 @@ router.post("/credits/staff", waive.staffCredits);
 router.post("/credits/waive", waive.waive);
 router.post("/credits/reverse", waive.reverse);
 router.post("/credits/history", waive.history);
+router.post("/credits/statement", waive.statement);
 router.post("/credits/clear/preview", clr.preview);
 router.post("/credits/clear/apply", clr.apply);
 router.post("/credits/clear/list", clr.list);
