@@ -1,5 +1,5 @@
 const pool = require("../config/db");
-const { openCreditInvoices } = require("../utils/appDues");
+const { openCreditInvoices, OUTSTANDING_SQL, COLLECTED_JOIN } = require("../utils/appDues");
 const { ensureWaiveTable, waivedShortByDay, officeCreditOfDay, creditStaffIds } = require("../utils/appWaive");
 const { logUserActivity } = require("../utils/logUserActivity");
 const { getISTTimestamp } = require("../utils/dateUtils");
@@ -342,6 +342,68 @@ exports.staffCredits = async (req, res) => {
   } catch (error) {
     console.error("waive staffCredits error:", error);
     res.status(500).json({ message: "Could not load this salesperson's credits" });
+  }
+};
+
+
+// A printable statement of one salesperson from a day: the day settlements, the credit bills, the money taken from shops
+// (and where it is now), the waive-offs, and what is owed today. Read only.
+exports.statement = async (req, res) => {
+  try {
+    const staffId = Number(req.body.staff_id);
+    const from = /^\d{4}-\d{2}-\d{2}$/.test(String(req.body.from || "")) ? String(req.body.from) : null;
+    if (!staffId || !from) return res.status(400).json({ message: "Choose a salesperson and a start date" });
+    const [shop, due, held, names] = await Promise.all([shopCredit(pool, staffId), officeDue(pool, staffId), heldCash(pool, staffId), staffNames(pool, [staffId])]);
+    const [days] = await pool.query(
+      `SELECT settlement_id, DATE_FORMAT(settle_date, '%Y-%m-%d') AS date, DATE_FORMAT(settled_at, '%H:%i') AS settled_time, invoice_count, total_amount, cash_amount, upi_amount, card_amount, credit_amount, details
+       FROM app_day_settlements WHERE staff_id = ? AND settle_date >= ? AND invoice_count > 0 ORDER BY settle_date, settlement_id`, [staffId, from]
+    );
+    const dayRows = [];
+    for (const d of days) {
+      let det = null;
+      try { det = typeof d.details === "string" ? JSON.parse(d.details) : d.details; } catch (e) { det = null; }
+      if (!det || det.undone) continue;
+      const h = det.handover || {};
+      dayRows.push({
+        date: d.date, settled_time: d.settled_time, bills: d.invoice_count, sale: money(d.total_amount), cash: money(d.cash_amount), upi: money(d.upi_amount), card: money(d.card_amount), credit: money(d.credit_amount),
+        net_payable: money(h.net_payable), received: money((h.received || {}).total), difference: money(h.difference), extra_charge: money(h.extra_charge),
+        paid_later: money((det.credit_payments || []).reduce((t, p) => t + Number(p.total || 0), 0)),
+      });
+    }
+    const [bills] = await pool.query(
+      `SELECT i.invoice_no, DATE_FORMAT(i.invoice_date, '%Y-%m-%d') AS date, i.status, s.shop_name, i.total_amount, i.credit_amount,
+              COALESCE(c.collected, 0) AS collected, ${OUTSTANDING_SQL} AS owed
+       FROM app_invoices i ${COLLECTED_JOIN} LEFT JOIN app_shops s ON s.shop_id = i.shop_id
+       WHERE i.staff_id = ? AND i.invoice_date >= ? AND i.status <> 'rejected' AND i.credit_amount > 0
+       ORDER BY i.invoice_date, i.app_invoice_id`, [staffId, from]
+    );
+    const [pays] = await pool.query(
+      `SELECT p.payment_id, DATE_FORMAT(p.created_at, '%Y-%m-%d') AS date, DATE_FORMAT(p.created_at, '%H:%i') AS time, s.shop_name, p.cash_amount, p.upi_amount, p.card_amount, p.total_amount
+       FROM app_payments p LEFT JOIN app_shops s ON s.shop_id = p.shop_id WHERE p.staff_id = ? AND p.created_at >= ? ORDER BY p.created_at, p.payment_id`, [staffId, `${from} 00:00:00`]
+    );
+    const heldIds = new Set((await heldPayments(pool, staffId)).map((r) => r.payment_id));
+    const heldShown = new Set((await heldPayments(pool, staffId, { settledDaysOnly: true })).map((r) => r.payment_id));
+    const dayOf = new Map(dayRows.map((d) => [d.date, d]));
+    const payments = pays.map((p) => {
+      let where;
+      if (heldShown.has(p.payment_id)) where = "With the salesperson, not yet given to the office";
+      else if (heldIds.has(p.payment_id)) where = "Today's bills not settled yet; counted when the day is settled";
+      else if (dayOf.has(p.date)) where = "Given to the office with the day's settlement";
+      else where = "Received by the office";
+      return { date: p.date, time: p.time, shop_name: p.shop_name, cash: money(p.cash_amount), upi: money(p.upi_amount), card: money(p.card_amount), total: money(p.total_amount), where };
+    });
+    const [waives] = await pool.query(
+      `SELECT DATE_FORMAT(created_at, '%Y-%m-%d %H:%i') AS at, kind, amount, reason, reversed FROM app_waive_offs WHERE staff_id = ? AND created_at >= ? ORDER BY created_at`, [staffId, `${from} 00:00:00`]
+    );
+    res.json({
+      staff: { staff_id: staffId, name: names[staffId] || `Staff ${staffId}` }, from, generated_at: getISTTimestamp(),
+      summary: { shop_credit: shop.total, held: held.total, short: money(due.gross - due.excess), total: money(due.gross - due.excess + shop.total + held.total) },
+      days: dayRows, bills: bills.map((b) => ({ ...b, total_amount: money(b.total_amount), credit_amount: money(b.credit_amount), collected: money(b.collected), owed: money(b.owed) })),
+      payments, waives: waives.map((w) => ({ ...w, amount: money(w.amount), label: KIND_LABEL[w.kind] || w.kind, reversed: Number(w.reversed) === 1 })),
+    });
+  } catch (error) {
+    console.error("waive statement error:", error);
+    res.status(500).json({ message: `Could not prepare the statement: ${error.message}` });
   }
 };
 
