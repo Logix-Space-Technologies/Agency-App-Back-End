@@ -79,13 +79,31 @@ const openCreditInvoices = async (db, { shopIds = null, routeId = null, staffId 
   if (routeId) { where.push("i.shop_id IN (SELECT shop_id FROM app_shops WHERE route_id = ?)"); params.push(routeId); }
   if (staffId) { where.push("i.staff_id = ?"); params.push(staffId); }
   if (settledOnly) where.push("i.status = 'settled'");
+  // View Credit leaves out what happened on a day that is not settled yet: money a shop paid the salesperson on such a day
+  // does not lower the shop's credit until the day is settled (it is not in his hand either), so the total stays whole.
+  let collectedJoin = COLLECTED_JOIN;
+  let joinParams = [];
+  if (settledOnly) {
+    const [open] = await db.query("SELECT DISTINCT staff_id, DATE_FORMAT(invoice_date, '%Y-%m-%d') AS d FROM app_invoices WHERE status = 'pending'");
+    if (open.length) {
+      collectedJoin = `LEFT JOIN (
+    SELECT invoice_id, SUM(amount) AS collected FROM (
+      SELECT a.invoice_id, a.amount FROM app_payment_allocations a LEFT JOIN app_payments p ON p.payment_id = a.payment_id
+      WHERE p.payment_id IS NULL OR NOT (${open.map(() => "(p.staff_id = ? AND DATE(p.created_at) = ?)").join(" OR ")})
+      UNION ALL
+      SELECT invoice_id, amount FROM app_waive_offs WHERE kind = 'shop_dues' AND reversed = 0
+    ) cx GROUP BY invoice_id
+  ) c ON c.invoice_id = i.app_invoice_id`;
+      joinParams = open.flatMap((r) => [r.staff_id, r.d]);
+    }
+  }
   const [rows] = await db.query(
     `SELECT i.app_invoice_id, i.shop_id, i.staff_id, i.status, i.final_sale_tracking_id,
             DATE_FORMAT(i.invoice_date, '%Y-%m') AS ym, DATE_FORMAT(i.invoice_date, '%Y-%m-%d') AS ymd, ${OUTSTANDING_SQL} AS owed
-     FROM app_invoices i ${COLLECTED_JOIN}
+     FROM app_invoices i ${collectedJoin}
      WHERE i.status <> 'rejected' AND i.credit_amount > 0 AND ${OUTSTANDING_SQL} > 0.004
        ${where.length ? "AND " + where.join(" AND ") : ""}`,
-    params
+    [...joinParams, ...params]
   );
   return capByBooks(db, rows, "owed");
 };
