@@ -147,7 +147,7 @@ exports.preview = async (req, res) => {
   } catch (error) {
     if (error.status) return res.status(error.status).json({ message: error.message });
     console.error("clear credit preview error:", error);
-    res.status(500).json({ message: "Could not work out what would be cleared" });
+    res.status(500).json({ message: `Could not work out what would be cleared: ${error.message}` });
   }
 };
 
@@ -234,7 +234,7 @@ exports.apply = async (req, res) => {
     try { await connection.rollback(); } catch (e) { /* nothing to undo */ }
     if (error.status) return res.status(error.status).json({ message: error.message });
     console.error("clear credit apply error:", error);
-    res.status(500).json({ message: "Could not clear the credit" });
+    res.status(500).json({ message: `Could not clear the credit: ${error.message}` });
   } finally {
     connection.release();
   }
@@ -255,7 +255,7 @@ exports.list = async (req, res) => {
   } catch (error) {
     if (error.status) return res.status(error.status).json({ message: error.message });
     console.error("clear credit list error:", error);
-    res.status(500).json({ message: "Could not load the earlier clearances" });
+    res.status(500).json({ message: `Could not load the earlier clearances: ${error.message}` });
   }
 };
 
@@ -295,7 +295,7 @@ exports.revoke = async (req, res) => {
     try { await connection.rollback(); } catch (e) { /* nothing to undo */ }
     if (error.status) return res.status(error.status).json({ message: error.message });
     console.error("clear credit revoke error:", error);
-    res.status(500).json({ message: "Could not revoke the clearance" });
+    res.status(500).json({ message: `Could not revoke the clearance: ${error.message}` });
   } finally {
     connection.release();
   }
@@ -323,6 +323,6 @@ exports.shopReport = async (req, res) => {
   } catch (error) {
     if (error.status) return res.status(error.status).json({ message: error.message });
     console.error("clear credit shop report error:", error);
-    res.status(500).json({ message: "Could not prepare the shop credit list" });
+    res.status(500).json({ message: `Could not prepare the shop credit list: ${error.message}` });
   }
 };
