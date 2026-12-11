@@ -813,7 +813,7 @@ exports.fetchCreditStaff = async (req, res) => {
        WHERE fs.isActive = 1 AND ABS(${CREDIT}) > 0.004`
     );
     const appDays = await appDayCreditAll();
-    const shopBills = await require("../utils/appDues").openCreditInvoices(pool, {});
+    const shopBills = await require("../utils/appDues").openCreditInvoices(pool, { settledOnly: true });
     const ids = [...new Set(shopBills.map((r) => r.staff_id))];
     const [people] = ids.length ? await pool.query("SELECT user_id, name FROM users WHERE user_id IN (?)", [ids]) : [[]];
     const nameOf = new Map(people.map((u) => [u.user_id, u.name]));
