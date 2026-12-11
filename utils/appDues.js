@@ -90,7 +90,8 @@ const openCreditInvoices = async (db, { shopIds = null, routeId = null, staffId 
       collectedJoin = `LEFT JOIN (
     SELECT invoice_id, SUM(amount) AS collected FROM (
       SELECT a.invoice_id, a.amount FROM app_payment_allocations a LEFT JOIN app_payments p ON p.payment_id = a.payment_id
-      WHERE p.payment_id IS NULL OR NOT (${open.map(() => "(p.staff_id = ? AND DATE(p.created_at) = ?)").join(" OR ")})
+      WHERE p.payment_id IS NULL OR a.invoice_id IN (SELECT invoice_id FROM app_waive_offs WHERE kind = 'shop_dues' AND reversed = 0 AND invoice_id IS NOT NULL)
+         OR NOT (${open.map(() => "(p.staff_id = ? AND DATE(p.created_at) = ?)").join(" OR ")})
       UNION ALL
       SELECT invoice_id, amount FROM app_waive_offs WHERE kind = 'shop_dues' AND reversed = 0
     ) cx GROUP BY invoice_id
@@ -108,9 +109,12 @@ const openCreditInvoices = async (db, { shopIds = null, routeId = null, staffId 
   );
   if (settledOnly && joinParams.length && rows.length) {
     // The books were already raised by those payments (a payment on a settled bill is posted at once); give that back.
+    // Bills already waived off (cleared) keep their payments: leaving them out would bring a cleared bill back.
     const [back] = await db.query(
       `SELECT a.invoice_id, SUM(a.amount) AS amt FROM app_payment_allocations a JOIN app_payments p ON p.payment_id = a.payment_id
-       WHERE ${joinParams.length ? Array(joinParams.length / 2).fill("(p.staff_id = ? AND DATE(p.created_at) = ?)").join(" OR ") : "0"} GROUP BY a.invoice_id`,
+       WHERE (${Array(joinParams.length / 2).fill("(p.staff_id = ? AND DATE(p.created_at) = ?)").join(" OR ")})
+         AND a.invoice_id NOT IN (SELECT invoice_id FROM app_waive_offs WHERE kind = 'shop_dues' AND reversed = 0 AND invoice_id IS NOT NULL)
+       GROUP BY a.invoice_id`,
       joinParams
     );
     const addBack = new Map(back.map((b) => [b.invoice_id, Number(b.amt)]));
