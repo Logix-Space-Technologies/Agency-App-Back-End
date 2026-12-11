@@ -5,6 +5,7 @@ const d = require("../controllers/appSettlementController");
 const e = require("../controllers/appDayController");
 const corr = require("../controllers/appCorrectionController");
 const waive = require("../controllers/appWaiveController");
+const clr = require("../controllers/appClearCreditController");
 
 router.post("/routes", c.listRoutes);
 router.post("/routes/save", c.saveRoute);
@@ -21,6 +22,10 @@ router.post("/credits/staff", waive.staffCredits);
 router.post("/credits/waive", waive.waive);
 router.post("/credits/reverse", waive.reverse);
 router.post("/credits/history", waive.history);
+router.post("/credits/clear/preview", clr.preview);
+router.post("/credits/clear/apply", clr.apply);
+router.post("/credits/clear/list", clr.list);
+router.post("/credits/clear/revoke", clr.revoke);
 router.post("/shops/save", c.saveShop);
 router.post("/shops/delete", c.deleteShop);
 

@@ -508,7 +508,36 @@ exports.waive = async (req, res) => {
   }
 };
 
-// Puts a waive-off back: the credit is owed again. The record stays, marked as reversed.
+// Puts one waive-off batch back inside a running transaction: the credit is owed again. Returns the amount, or null when the
+// batch is missing or already reversed. The rows stay, marked as reversed.
+const reverseBatch = async (connection, batchId, adminId, reason) => {
+  const [rows] = await connection.query("SELECT * FROM app_waive_offs WHERE batch_id = ? AND reversed = 0 FOR UPDATE", [String(batchId || "")]);
+  if (!rows.length) return null;
+  const now = getISTTimestamp();
+  let total = 0;
+  for (const r of rows) {
+    total = money(total + Number(r.amount));
+    await connection.query(
+      "UPDATE app_waive_offs SET reversed = 1, reversed_by = ?, reversed_at = ?, reverse_reason = ? WHERE waive_id = ?",
+      [adminId, now, reason, r.waive_id]
+    );
+    if (r.kind === "shop_dues") {
+      const [[inv]] = await connection.query("SELECT status, final_sale_tracking_id FROM app_invoices WHERE app_invoice_id = ?", [r.invoice_id]);
+      if (inv && inv.status === "settled" && inv.final_sale_tracking_id) await markUnpaid(connection, inv.final_sale_tracking_id, Number(r.amount));
+    } else if (r.kind === "marketing_credit") {
+      if (r.tracking) await markUnpaid(connection, r.tracking, Number(r.amount));
+    } else if (r.kind === "stock_charged") {
+      const [[s]] = await connection.query("SELECT details FROM app_day_settlements WHERE settlement_id = ?", [r.settlement_id]);
+      let det = null;
+      try { det = s && s.details ? (typeof s.details === "string" ? JSON.parse(s.details) : s.details) : null; } catch (e) { det = null; }
+      const tracking = det && det.undo && det.undo.ds_tracking;
+      if (tracking) await markUnpaid(connection, tracking, Number(r.amount));
+    }
+  }
+  return { total, staffId: rows[0].staff_id };
+};
+exports.reverseBatch = reverseBatch;
+
 exports.reverse = async (req, res) => {
   const connection = await pool.getConnection();
   try {
@@ -517,32 +546,11 @@ exports.reverse = async (req, res) => {
     const reason = text(req.body.reason, 300);
     if (!reason) throw fail(400, "Write why the waive-off is being reversed");
     await connection.beginTransaction();
-    const [rows] = await connection.query("SELECT * FROM app_waive_offs WHERE batch_id = ? AND reversed = 0 FOR UPDATE", [String(req.body.batch_id || "")]);
-    if (!rows.length) throw fail(400, "This waive-off is already reversed or does not exist");
-    const now = getISTTimestamp();
-    let total = 0;
-    for (const r of rows) {
-      total = money(total + Number(r.amount));
-      await connection.query(
-        "UPDATE app_waive_offs SET reversed = 1, reversed_by = ?, reversed_at = ?, reverse_reason = ? WHERE waive_id = ?",
-        [adminId, now, reason, r.waive_id]
-      );
-      if (r.kind === "shop_dues") {
-        const [[inv]] = await connection.query("SELECT status, final_sale_tracking_id FROM app_invoices WHERE app_invoice_id = ?", [r.invoice_id]);
-        if (inv && inv.status === "settled" && inv.final_sale_tracking_id) await markUnpaid(connection, inv.final_sale_tracking_id, Number(r.amount));
-      } else if (r.kind === "marketing_credit") {
-        if (r.tracking) await markUnpaid(connection, r.tracking, Number(r.amount));
-      } else if (r.kind === "stock_charged") {
-        const [[s]] = await connection.query("SELECT details FROM app_day_settlements WHERE settlement_id = ?", [r.settlement_id]);
-        let det = null;
-        try { det = s && s.details ? (typeof s.details === "string" ? JSON.parse(s.details) : s.details) : null; } catch (e) { det = null; }
-        const tracking = det && det.undo && det.undo.ds_tracking;
-        if (tracking) await markUnpaid(connection, tracking, Number(r.amount));
-      }
-    }
+    const done = await reverseBatch(connection, req.body.batch_id, adminId, reason);
+    if (!done) throw fail(400, "This waive-off is already reversed or does not exist");
     await connection.commit();
-    await logUserActivity({ req, user_id: adminId, action: `Reversed waive-off ${req.body.batch_id} of Rs. ${total} (${reason})`, reference_type: "app_waive_off", reference_id: rows[0].staff_id });
-    res.json({ message: `Rs. ${total} is owed again` });
+    await logUserActivity({ req, user_id: adminId, action: `Reversed waive-off ${req.body.batch_id} of Rs. ${done.total} (${reason})`, reference_type: "app_waive_off", reference_id: done.staffId });
+    res.json({ message: `Rs. ${done.total} is owed again` });
   } catch (error) {
     try { await connection.rollback(); } catch (e) { /* nothing to undo */ }
     if (error.status) return res.status(error.status).json({ message: error.message });
@@ -553,5 +561,8 @@ exports.reverse = async (req, res) => {
   }
 };
 
+exports.officeDue = officeDue;
+exports.allShortages = (db) => shortages(db, null);
+exports.markPaid = markPaid;
 exports.shortages = shortages;
 exports.shopCredit = shopCredit;
