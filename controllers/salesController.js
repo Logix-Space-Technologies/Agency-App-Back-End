@@ -695,7 +695,7 @@ exports.fetchCreditCustomers = async (req, res) => {
 // One credit line per settled mobile-app day: the shortage in what was handed over, less what was paid afterwards from
 // View Credit (kept in the settlement record) and what was waived off. What shops have not paid is part of the
 // salesperson's total too, but listed shop by shop (all bills, settled or not), not on the day's line.
-const appDayCreditRows = async (staffId, startDate, endDate) => {
+const appDayCreditRows = async (staffId, startDate, endDate, includeAll = false) => {
   const { officeCreditOfDay } = require("../utils/appWaive");
   const waivedDay = await require("../utils/appWaive").waivedShortByDay(pool);
   const conds = ["d.invoice_count > 0"];
@@ -730,7 +730,7 @@ const appDayCreditRows = async (staffId, startDate, endDate) => {
     const shopUnpaid = (det.invoices || []).reduce((t, i) => t + (unpaid[i.tracking_id] || 0), 0);
     const waivedOff = waivedDay[d.settlement_id] || 0;
     const credit = officeCreditOfDay(det, waivedOff);
-    if (Math.abs(credit) < 0.01) continue;
+    if (!includeAll && Math.abs(credit) < 0.01) continue; // includeAll: View Credit's bill list shows the days with nothing owed too
     const ex = h.expenses || {};
     const finalAmount = r2(Number(h.net_payable)); // what had to be handed to the office
     const total = r2(finalAmount + Number(ex.total || 0));
@@ -1022,10 +1022,6 @@ LEFT JOIN
     Customers c ON c.id = fs.UserId
 WHERE 
     fs.UserId = ? AND fs.isActive = 1 
-    AND (
-        ((fs.TotalAmount - (fs.FuelExpenses + fs.VehcileServiceExpenses + fs.OtherExpenses)) - fs.AmountPaid) > 0
-        OR ((fs.TotalAmount - (fs.FuelExpenses + fs.VehcileServiceExpenses + fs.OtherExpenses)) - fs.AmountPaid) < 0
-    )
         ${dateFilter}
         ORDER BY fs.DateofTransaction DESC
         `,
@@ -1067,7 +1063,8 @@ GROUP BY
     );
 
  // Mobile-app days: what the salesman still has to hand over after each settlement (short), less what he paid later.
-    const appRows = await appDayCreditRows(marketing_staff_id, startDate, endDate);
+    const appRowsAll = await appDayCreditRows(marketing_staff_id, startDate, endDate, true); // every settled day, also those with nothing owed
+    const appRows = appRowsAll.filter((r) => Math.abs(r.credit) >= 0.01); // the totals count only days with credit
     // Waive-offs are not payments: the bill's paid figure leaves them out and shows them on their own.
     const trackings = rows.map((r) => r.sale_tracking_Id).filter(Boolean);
     const waivedBy = {};
@@ -1085,12 +1082,14 @@ GROUP BY
       r.waived_off = w;
       if (w) r.AmountPaid = Number(r.AmountPaid) - w;
     }
-    const all = [...rows, ...appRows].sort((x, y) => new Date(y.DateofTransaction) - new Date(x.DateofTransaction));
-    const pageRows = all.slice(offset, offset + Number(limit));
+    const creditRows = rows.filter((r) => Math.abs(Number(r.credit)) > 0.004); // bills with nothing owed are listed but do not change the totals
+    const all = [...creditRows, ...appRows];
+    const listed = [...rows, ...appRowsAll].sort((x, y) => new Date(y.DateofTransaction) - new Date(x.DateofTransaction));
+    const pageRows = listed.slice(offset, offset + Number(limit));
     const info = creditInfo[0]
       ? { ...creditInfo[0] }
       : { UserId: marketing_staff_id, TotalAmount: 0, TotalPaid: 0, Credit: 0 };
-    info.TotalPaid = Number(info.TotalPaid || 0) - rows.reduce((t, r) => t + (r.waived_off || 0), 0);
+    info.TotalPaid = Number(info.TotalPaid || 0) - creditRows.reduce((t, r) => t + (r.waived_off || 0), 0);
     for (const r of appRows) {
       info.TotalAmount = Number(info.TotalAmount || 0) + r.TotalAmount;
       info.TotalPaid = Number(info.TotalPaid || 0) + r.AmountPaid;
@@ -1129,7 +1128,7 @@ GROUP BY
     } catch (e) { console.warn("view credit waived figure:", e.message); }
     // The summary is shown even when nothing is owed any more, so a cleared credit reads as zero.
     const creditInfoAll = [info];
-    const totalRecordsAll = totalRecords + appRows.length;
+    const totalRecordsAll = listed.length;
 
     res.json({
       success: true,
