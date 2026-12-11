@@ -84,19 +84,30 @@ const openCreditInvoices = async (db, { shopIds = null, routeId = null, staffId 
   // does not lower the shop's credit until the day is settled (it is not in his hand either), so the total stays whole.
   let collectedJoin = COLLECTED_JOIN;
   let joinParams = [];
+  let pairParams = [];
+  let clearedUpTo = "1000-01-01";
   if (settledOnly) {
     const [open] = await db.query("SELECT DISTINCT staff_id, DATE_FORMAT(invoice_date, '%Y-%m-%d') AS d FROM app_invoices WHERE status = 'pending'");
     if (open.length) {
+      // Bills on or before the last "clear old credit" day are left alone: that clearing already counted what was paid by then.
+      let cutoff = "1000-01-01";
+      try {
+        const [[c]] = await db.query("SELECT DATE_FORMAT(MAX(cutoff_date), '%Y-%m-%d') AS d FROM app_credit_clearances WHERE reversed = 0");
+        if (c && c.d) cutoff = c.d;
+      } catch (e) { if (e.code !== "ER_NO_SUCH_TABLE") throw e; }
+      pairParams = open.flatMap((r) => [r.staff_id, r.d]);
+      clearedUpTo = cutoff;
       collectedJoin = `LEFT JOIN (
     SELECT invoice_id, SUM(amount) AS collected FROM (
       SELECT a.invoice_id, a.amount FROM app_payment_allocations a LEFT JOIN app_payments p ON p.payment_id = a.payment_id
-      WHERE p.payment_id IS NULL OR a.invoice_id IN (SELECT invoice_id FROM app_waive_offs WHERE kind = 'shop_dues' AND reversed = 0 AND invoice_id IS NOT NULL)
+        LEFT JOIN app_invoices ai ON ai.app_invoice_id = a.invoice_id
+      WHERE p.payment_id IS NULL OR ai.invoice_date <= ? OR a.invoice_id IN (SELECT invoice_id FROM app_waive_offs WHERE kind = 'shop_dues' AND reversed = 0 AND invoice_id IS NOT NULL)
          OR NOT (${open.map(() => "(p.staff_id = ? AND DATE(p.created_at) = ?)").join(" OR ")})
       UNION ALL
       SELECT invoice_id, amount FROM app_waive_offs WHERE kind = 'shop_dues' AND reversed = 0
     ) cx GROUP BY invoice_id
   ) c ON c.invoice_id = i.app_invoice_id`;
-      joinParams = open.flatMap((r) => [r.staff_id, r.d]);
+      joinParams = [cutoff, ...pairParams];
     }
   }
   const [rows] = await db.query(
@@ -107,15 +118,17 @@ const openCreditInvoices = async (db, { shopIds = null, routeId = null, staffId 
        ${where.length ? "AND " + where.join(" AND ") : ""}`,
     [...joinParams, ...params]
   );
-  if (settledOnly && joinParams.length && rows.length) {
+  if (settledOnly && pairParams.length && rows.length) {
     // The books were already raised by those payments (a payment on a settled bill is posted at once); give that back.
     // Bills already waived off (cleared) keep their payments: leaving them out would bring a cleared bill back.
     const [back] = await db.query(
       `SELECT a.invoice_id, SUM(a.amount) AS amt FROM app_payment_allocations a JOIN app_payments p ON p.payment_id = a.payment_id
-       WHERE (${Array(joinParams.length / 2).fill("(p.staff_id = ? AND DATE(p.created_at) = ?)").join(" OR ")})
+       JOIN app_invoices ai ON ai.app_invoice_id = a.invoice_id
+       WHERE (${Array(pairParams.length / 2).fill("(p.staff_id = ? AND DATE(p.created_at) = ?)").join(" OR ")})
+         AND ai.invoice_date > ?
          AND a.invoice_id NOT IN (SELECT invoice_id FROM app_waive_offs WHERE kind = 'shop_dues' AND reversed = 0 AND invoice_id IS NOT NULL)
        GROUP BY a.invoice_id`,
-      joinParams
+      [...pairParams, clearedUpTo]
     );
     const addBack = new Map(back.map((b) => [b.invoice_id, Number(b.amt)]));
     for (const r of rows) r.add_back = addBack.get(r.app_invoice_id) || 0;
