@@ -563,6 +563,7 @@ exports.reverse = async (req, res) => {
 
 exports.officeDue = officeDue;
 exports.allShortages = (db) => shortages(db, null);
+exports.allExtraPaid = (db) => extraPaid(db, null);
 exports.markPaid = markPaid;
 exports.shortages = shortages;
 exports.shopCredit = shopCredit;
