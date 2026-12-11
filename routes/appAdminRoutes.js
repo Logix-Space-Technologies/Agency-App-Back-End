@@ -25,6 +25,7 @@ router.post("/credits/history", waive.history);
 router.post("/credits/clear/preview", clr.preview);
 router.post("/credits/clear/apply", clr.apply);
 router.post("/credits/clear/list", clr.list);
+router.post("/credits/clear/shop-report", clr.shopReport);
 router.post("/credits/clear/revoke", clr.revoke);
 router.post("/shops/save", c.saveShop);
 router.post("/shops/delete", c.deleteShop);

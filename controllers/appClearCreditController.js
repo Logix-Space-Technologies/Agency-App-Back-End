@@ -4,6 +4,7 @@ const { getISTTimestamp, getISTDate } = require("../utils/dateUtils");
 const { ensureWaiveTable } = require("../utils/appWaive");
 const { ensureTable: ensureDuesHandovers, heldPayments } = require("../utils/appDuesHeld");
 const waive = require("./appWaiveController");
+const { openCreditInvoices } = require("../utils/appDues");
 
 // "Clear the credit up to a date": the office settled everything up to a cut-off day outside the system, so from the next day the
 // system should only show new credit. It uses the same waive-off records as one-by-one waive-offs (so the phone, View Credit and the
@@ -36,8 +37,14 @@ const CREATE_SQL = `CREATE TABLE IF NOT EXISTS app_credit_clearances (
   PRIMARY KEY (run_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`;
 let ready = null;
+const addColumn = (sql) => pool.query(sql).catch((e) => { if (e.code !== "ER_DUP_FIELDNAME") throw e; });
 const ensureTable = () => {
-  if (!ready) ready = pool.query(CREATE_SQL).catch((e) => { ready = null; throw e; });
+  if (!ready) {
+    ready = pool.query(CREATE_SQL)
+      .then(() => addColumn("ALTER TABLE app_credit_clearances ADD COLUMN shop_total DECIMAL(12,2) NOT NULL DEFAULT 0"))
+      .then(() => addColumn("ALTER TABLE app_credit_clearances ADD COLUMN shop_snapshot LONGTEXT"))
+      .catch((e) => { ready = null; throw e; });
+  }
   return ready;
 };
 
@@ -49,13 +56,43 @@ const requireAdmin = async (db, adminId) => {
   return u;
 };
 
+// Shops' unpaid bills dated on or before the cut-off, with what the office needs to collect them by hand.
+const shopBills = async (db, cutoff) => {
+  const open = (await openCreditInvoices(db, {})).filter((r) => r.ymd <= cutoff && Number(r.owed) > 0.004);
+  if (!open.length) return [];
+  const ids = open.map((r) => r.app_invoice_id);
+  const info = new Map();
+  for (let k = 0; k < ids.length; k += 1000) {
+    const [rows] = await db.query(
+      `SELECT i.app_invoice_id, i.invoice_no, i.total_amount, s.shop_name, s.phone, r.route_name, u.name AS staff_name
+       FROM app_invoices i JOIN app_shops s ON s.shop_id = i.shop_id
+       LEFT JOIN app_routes r ON r.route_id = s.route_id LEFT JOIN users u ON u.user_id = i.staff_id
+       WHERE i.app_invoice_id IN (?)`,
+      [ids.slice(k, k + 1000)]
+    );
+    rows.forEach((x) => info.set(x.app_invoice_id, x));
+  }
+  return open
+    .map((r) => {
+      const x = info.get(r.app_invoice_id) || {};
+      return {
+        app_invoice_id: r.app_invoice_id, invoice_no: x.invoice_no || String(r.app_invoice_id), date: r.ymd, shop_id: r.shop_id, shop_name: x.shop_name || `Shop ${r.shop_id}`,
+        phone: x.phone || "", route_name: x.route_name || "", staff_id: r.staff_id, staff_name: x.staff_name || "", total: money(x.total_amount), owed: money(r.owed),
+        status: r.status, tracking: r.final_sale_tracking_id || null,
+      };
+    })
+    .sort((a, b) => a.route_name.localeCompare(b.route_name) || a.shop_name.localeCompare(b.shop_name) || (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+};
+
 // What would be cleared for every salesperson. `db` may be a transaction connection.
-const plan = async (db, cutoff) => {
+const plan = async (db, cutoff, includeShops = false) => {
   const [due, held] = await Promise.all([waive.allShortages(db), heldPayments(db, null)]);
   const ids = new Set();
   due.filter((x) => x.owed > 0.004 && x.date <= cutoff).forEach((x) => ids.add(x.staff_id));
   const heldOld = held.filter((p) => p.paid_date <= cutoff);
   heldOld.forEach((p) => ids.add(p.staff_id));
+  const shops = includeShops ? await shopBills(db, cutoff) : [];
+  shops.forEach((b) => ids.add(b.staff_id));
   const [names] = ids.size ? await db.query("SELECT user_id, name FROM users WHERE user_id IN (?)", [[...ids]]) : [[]];
   const nameOf = new Map(names.map((u) => [u.user_id, u.name]));
   const rows = [];
@@ -75,7 +112,9 @@ const plan = async (db, cutoff) => {
     const heldRows = heldOld.filter((p) => p.staff_id === sid);
     const oldOwed = money(old.reduce((t, x) => t + x.owed, 0));
     const waived = money(take.reduce((t, x) => t + x.take, 0));
+    const myShops = shops.filter((b) => b.staff_id === sid);
     rows.push({
+      shop_total: money(myShops.reduce((t, b) => t + b.owed, 0)), shop_bills: myShops.length, shop_list: myShops,
       staff_id: sid, name: nameOf.get(sid) || `Staff ${sid}`,
       cash_short: sum("cash_short"), stock_charged: sum("stock_charged"), marketing_credit: sum("marketing_credit"),
       waive_total: waived, not_cleared: money(oldOwed - waived), held_total: money(heldRows.reduce((t, p) => t + p.total, 0)), held_count: heldRows.length,
@@ -85,10 +124,16 @@ const plan = async (db, cutoff) => {
   }
   rows.sort((a, b) => a.name.localeCompare(b.name));
   const tot = (k) => money(rows.reduce((t, r) => t + r[k], 0));
-  return { rows, totals: { staff: rows.length, waive_total: tot("waive_total"), held_total: tot("held_total"), not_cleared: tot("not_cleared") } };
+  return {
+    rows, shops,
+    totals: {
+      staff: rows.length, waive_total: tot("waive_total"), held_total: tot("held_total"), not_cleared: tot("not_cleared"),
+      shop_total: tot("shop_total"), shop_bills: shops.length, shop_count: new Set(shops.map((b) => b.shop_id)).size,
+    },
+  };
 };
 
-const strip = (p) => ({ ...p, rows: p.rows.map(({ items, held, ...r }) => ({ ...r, lines: items.length, held_payments: held.length })) });
+const strip = (p) => ({ ...p, shops: undefined, rows: p.rows.map(({ items, held, shop_list, ...r }) => ({ ...r, lines: items.length, held_payments: held.length })) });
 
 exports.preview = async (req, res) => {
   try {
@@ -98,7 +143,7 @@ exports.preview = async (req, res) => {
     const cutoff = req.body.cutoff;
     if (!isDate(cutoff)) throw fail(400, "Choose the last day to clear (all credit up to and including it)");
     if (cutoff >= getISTDate()) throw fail(400, "The last day to clear must be before today");
-    res.json({ cutoff, ...strip(await plan(pool, cutoff)) });
+    res.json({ cutoff, ...strip(await plan(pool, cutoff, req.body.include_shops === true)) });
   } catch (error) {
     if (error.status) return res.status(error.status).json({ message: error.message });
     console.error("clear credit preview error:", error);
@@ -121,12 +166,14 @@ exports.apply = async (req, res) => {
     await connection.beginTransaction();
     // Nobody else changes these salesperson days or payments while this runs.
     await connection.query("SELECT settlement_id FROM app_day_settlements FOR UPDATE");
-    const p = await plan(connection, cutoff);
+    const includeShops = req.body.include_shops === true;
+    const p = await plan(connection, cutoff, includeShops);
     const asked = req.body.expect || {};
-    if (Math.abs(money(asked.waive_total) - p.totals.waive_total) > 0.005 || Math.abs(money(asked.held_total) - p.totals.held_total) > 0.005) {
+    if (Math.abs(money(asked.waive_total) - p.totals.waive_total) > 0.005 || Math.abs(money(asked.held_total) - p.totals.held_total) > 0.005
+      || (includeShops && Math.abs(money(asked.shop_total) - p.totals.shop_total) > 0.005)) {
       throw fail(409, "The figures changed since you looked. Press Preview again and check them.");
     }
-    if (!p.rows.length) throw fail(400, "There is nothing to clear up to that day.");
+    if (!p.rows.length && !p.shops.length) throw fail(400, "There is nothing to clear up to that day.");
 
     const now = getISTTimestamp();
     const reason = `Settled separately up to ${dmy(cutoff)}: ${note}`.slice(0, 300);
@@ -146,6 +193,19 @@ exports.apply = async (req, res) => {
           if (it.kind === "stock_charged" || it.kind === "marketing_credit") await waive.markPaid(connection, it.tracking, it.take);
         }
       }
+      if (r.shop_list.length) {
+        const batch = `W${runTag}${String(r.staff_id).padStart(3, "0")}S`;
+        batches.push(batch);
+        for (const b of r.shop_list) {
+          await connection.query(
+            `INSERT INTO app_waive_offs (batch_id, kind, staff_id, shop_id, invoice_id, amount, reason, created_by, created_at)
+             VALUES (?, 'shop_dues', ?, ?, ?, ?, ?, ?, ?)`,
+            [batch, b.staff_id, b.shop_id, b.app_invoice_id, b.owed, reason, admin.user_id, now]
+          );
+          // A bill already booked in the office system shows the cleared part as paid there too.
+          if (b.status === "settled" && b.tracking) await waive.markPaid(connection, b.tracking, b.owed);
+        }
+      }
       if (r.held.length) {
         const sum = (k) => money(r.held.reduce((t, x) => t + x[k], 0));
         const ins = await connection.query(
@@ -157,11 +217,11 @@ exports.apply = async (req, res) => {
         handovers.push(ins[0].insertId);
       }
     }
-    const summary = p.rows.map((r) => ({ staff_id: r.staff_id, name: r.name, cash_short: r.cash_short, stock_charged: r.stock_charged, marketing_credit: r.marketing_credit, held_total: r.held_total, not_cleared: r.not_cleared }));
+    const summary = p.rows.map((r) => ({ staff_id: r.staff_id, name: r.name, cash_short: r.cash_short, stock_charged: r.stock_charged, marketing_credit: r.marketing_credit, held_total: r.held_total, shop_total: r.shop_total, not_cleared: r.not_cleared }));
     const [run] = await connection.query(
-      `INSERT INTO app_credit_clearances (cutoff_date, note, staff_count, waived_total, held_total, waive_batches, handover_ids, summary, created_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [cutoff, note, p.rows.length, p.totals.waive_total, p.totals.held_total, JSON.stringify(batches), JSON.stringify(handovers), JSON.stringify(summary), admin.user_id, now]
+      `INSERT INTO app_credit_clearances (cutoff_date, note, staff_count, waived_total, held_total, shop_total, shop_snapshot, waive_batches, handover_ids, summary, created_by, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [cutoff, note, p.rows.length, p.totals.waive_total, p.totals.held_total, p.totals.shop_total, includeShops ? JSON.stringify(p.shops) : null, JSON.stringify(batches), JSON.stringify(handovers), JSON.stringify(summary), admin.user_id, now]
     );
     await connection.commit();
     await logUserActivity({
@@ -169,7 +229,7 @@ exports.apply = async (req, res) => {
       action: `CREDIT CLEARED up to ${dmy(cutoff)}: Rs.${p.totals.waive_total} waived and Rs.${p.totals.held_total} held cash received, ${p.rows.length} salespeople (${note})`.slice(0, 245),
       reference_type: "app_credit_clearance", reference_id: run.insertId,
     });
-    res.json({ message: `Credit up to ${dmy(cutoff)} cleared for ${p.rows.length} salespeople: Rs. ${p.totals.waive_total} waived off and Rs. ${p.totals.held_total} of held cash marked received.`, run_id: run.insertId });
+    res.json({ message: `Credit up to ${dmy(cutoff)} cleared for ${p.rows.length} salespeople: Rs. ${p.totals.waive_total} waived off and Rs. ${p.totals.held_total} of held cash marked received${includeShops ? `, and Rs. ${p.totals.shop_total} of shop credit (${p.totals.shop_bills} bills) cleared` : ""}.`, run_id: run.insertId });
   } catch (error) {
     try { await connection.rollback(); } catch (e) { /* nothing to undo */ }
     if (error.status) return res.status(error.status).json({ message: error.message });
@@ -185,7 +245,7 @@ exports.list = async (req, res) => {
     await requireAdmin(pool, req.body.userId);
     await ensureTable();
     const [rows] = await pool.query(
-      `SELECT c.run_id, DATE_FORMAT(c.cutoff_date, '%Y-%m-%d') AS cutoff_date, c.note, c.staff_count, c.waived_total, c.held_total, c.summary,
+      `SELECT c.run_id, DATE_FORMAT(c.cutoff_date, '%Y-%m-%d') AS cutoff_date, c.note, c.staff_count, c.waived_total, c.held_total, c.shop_total, (c.shop_snapshot IS NOT NULL) AS has_shop_report, c.summary,
               DATE_FORMAT(c.created_at, '%Y-%m-%d %H:%i') AS created_at, a.name AS created_by, c.reversed,
               DATE_FORMAT(c.reversed_at, '%Y-%m-%d %H:%i') AS reversed_at, r.name AS reversed_by, c.reverse_reason
        FROM app_credit_clearances c LEFT JOIN users a ON a.user_id = c.created_by LEFT JOIN users r ON r.user_id = c.reversed_by
@@ -238,5 +298,31 @@ exports.revoke = async (req, res) => {
     res.status(500).json({ message: "Could not revoke the clearance" });
   } finally {
     connection.release();
+  }
+};
+
+// The shops' unpaid bills up to the cut-off, as a list to collect by hand. With run_id it is the list saved when that clearance was made
+// (the shops' credit is cleared then, so it can no longer be read live); with cutoff it is what is unpaid right now.
+exports.shopReport = async (req, res) => {
+  try {
+    await requireAdmin(pool, req.body.userId);
+    await ensureTable();
+    let bills, cutoff, savedAt = null;
+    if (req.body.run_id) {
+      const [[run]] = await pool.query("SELECT DATE_FORMAT(cutoff_date, '%Y-%m-%d') AS cutoff, shop_snapshot, DATE_FORMAT(created_at, '%Y-%m-%d %H:%i') AS at FROM app_credit_clearances WHERE run_id = ?", [Number(req.body.run_id)]);
+      if (!run) throw fail(404, "That clearance was not found");
+      if (!run.shop_snapshot) throw fail(404, "That clearance did not include shop credit");
+      bills = JSON.parse(run.shop_snapshot); cutoff = run.cutoff; savedAt = run.at;
+    } else {
+      cutoff = req.body.cutoff;
+      if (!isDate(cutoff)) throw fail(400, "Choose the last day");
+      bills = await shopBills(pool, cutoff);
+    }
+    const total = money(bills.reduce((t, b) => t + b.owed, 0));
+    res.json({ cutoff, saved_at: savedAt, generated_at: getISTTimestamp(), bills, totals: { bills: bills.length, shops: new Set(bills.map((b) => b.shop_id)).size, owed: total } });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ message: error.message });
+    console.error("clear credit shop report error:", error);
+    res.status(500).json({ message: "Could not prepare the shop credit list" });
   }
 };
