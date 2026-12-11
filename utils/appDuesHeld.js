@@ -60,7 +60,8 @@ const coveredUpTo = async (db, staffId) => {
 };
 
 // Payments still with the salesperson (oldest first), for one salesperson or everyone.
-const heldPayments = async (db, staffId = null) => {
+// settledDaysOnly: leave out payments of a day that still has unsettled bills; the day's settlement takes them in, so View Credit shows them after it.
+const heldPayments = async (db, staffId = null, { settledDaysOnly = false } = {}) => {
   const [rows] = await db.query(
     `SELECT p.payment_id, p.staff_id, p.shop_id, s.shop_name, DATE_FORMAT(p.created_at, '%Y-%m-%d') AS paid_date,
             DATE_FORMAT(p.created_at, '%H:%i') AS paid_time, p.cash_amount, p.upi_amount, p.card_amount, p.total_amount
@@ -71,6 +72,8 @@ const heldPayments = async (db, staffId = null) => {
        AND NOT EXISTS (
          SELECT 1 FROM app_day_settlements d
          WHERE d.staff_id = p.staff_id AND d.settle_date = DATE(p.created_at) AND d.invoice_count > 0 AND d.settled_at >= p.created_at)
+       ${settledDaysOnly ? `AND NOT EXISTS (
+         SELECT 1 FROM app_invoices pi WHERE pi.staff_id = p.staff_id AND pi.invoice_date = DATE(p.created_at) AND pi.status = 'pending')` : ""}
      ORDER BY p.payment_id`,
     staffId ? [staffId] : []
   );

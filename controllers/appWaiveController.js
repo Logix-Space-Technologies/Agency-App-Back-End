@@ -9,7 +9,7 @@ const { ensureTable: ensureDuesHandovers, heldPayments } = require("../utils/app
 // the salesperson, but what he owes the office does not: it moves here and stays until the office receives it.
 const heldCash = async (db, staffId = null, onDay = null) => {
   await ensureDuesHandovers();
-  const rows = (await heldPayments(db, staffId)).filter((p) => !onDay || onDay(p.paid_date));
+  const rows = (await heldPayments(db, staffId, { settledDaysOnly: true })).filter((p) => !onDay || onDay(p.paid_date));
   const byStaff = new Map();
   for (const p of rows) byStaff.set(p.staff_id, money((byStaff.get(p.staff_id) || 0) + p.total));
   return { total: money(rows.reduce((t, p) => t + p.total, 0)), byStaff, payments: rows };
