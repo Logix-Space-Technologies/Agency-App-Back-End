@@ -33,7 +33,8 @@ const capByBooks = async (db, rows, key) => {
   }
   const out = [];
   for (const r of rows) {
-    const left = settled(r) ? books.get(String(r.final_sale_tracking_id)) : undefined;
+    let left = settled(r) ? books.get(String(r.final_sale_tracking_id)) : undefined;
+    if (left !== undefined) left = money(left + Number(r.add_back || 0)); // add_back: money the books already have but the view leaves out (unsettled day)
     const owed = left === undefined ? money(r[key]) : money(Math.max(0, Math.min(Number(r[key]), left)));
     if (owed > 0.004) out.push({ ...r, [key]: owed });
   }
@@ -105,6 +106,16 @@ const openCreditInvoices = async (db, { shopIds = null, routeId = null, staffId 
        ${where.length ? "AND " + where.join(" AND ") : ""}`,
     [...joinParams, ...params]
   );
+  if (settledOnly && joinParams.length && rows.length) {
+    // The books were already raised by those payments (a payment on a settled bill is posted at once); give that back.
+    const [back] = await db.query(
+      `SELECT a.invoice_id, SUM(a.amount) AS amt FROM app_payment_allocations a JOIN app_payments p ON p.payment_id = a.payment_id
+       WHERE ${joinParams.length ? Array(joinParams.length / 2).fill("(p.staff_id = ? AND DATE(p.created_at) = ?)").join(" OR ") : "0"} GROUP BY a.invoice_id`,
+      joinParams
+    );
+    const addBack = new Map(back.map((b) => [b.invoice_id, Number(b.amt)]));
+    for (const r of rows) r.add_back = addBack.get(r.app_invoice_id) || 0;
+  }
   return capByBooks(db, rows, "owed");
 };
 
