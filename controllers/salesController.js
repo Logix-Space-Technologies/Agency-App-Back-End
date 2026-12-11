@@ -867,7 +867,7 @@ exports.fetchCreditStaff = async (req, res) => {
       }
     }
     const list = [...byStaff.values()]
-      .map((s) => ({ ...s, due: money(s.due), app_short: money(s.app_short), shop_credit: money(s.shop_credit), held: money(s.held) }))
+      .map((s) => ({ ...s, due: money(s.due), app_short: money(s.app_short), shop_credit: money(s.shop_credit), held: money(s.held), bills: money(s.due - s.app_short - s.shop_credit - s.held) })) // bills: marketing bills (and any paid extra), the rest of "Short to the office" on the person's page
       .sort((a, b) => (asc ? a.due - b.due : b.due - a.due) || String(a.name).localeCompare(String(b.name)));
 
     const owingList = list.filter((s) => s.due > 0.004);
