@@ -71,12 +71,14 @@ const duesByShop = async (db, shopIds) => {
 // The "deleted by the office" check looks into final_sale once per invoice, which is slow when run over
 // every invoice in the system. So first take only the few invoices that still owe money, then ask
 // final_sale about just those.
-const openCreditInvoices = async (db, { shopIds = null, routeId = null, staffId = null } = {}) => {
+// settledOnly: leave out bills of days not settled yet (View Credit counts a bill only once its day is settled).
+const openCreditInvoices = async (db, { shopIds = null, routeId = null, staffId = null, settledOnly = false } = {}) => {
   const where = [];
   const params = [];
   if (shopIds) { if (!shopIds.length) return []; where.push("i.shop_id IN (?)"); params.push(shopIds); }
   if (routeId) { where.push("i.shop_id IN (SELECT shop_id FROM app_shops WHERE route_id = ?)"); params.push(routeId); }
   if (staffId) { where.push("i.staff_id = ?"); params.push(staffId); }
+  if (settledOnly) where.push("i.status = 'settled'");
   const [rows] = await db.query(
     `SELECT i.app_invoice_id, i.shop_id, i.staff_id, i.status, i.final_sale_tracking_id,
             DATE_FORMAT(i.invoice_date, '%Y-%m') AS ym, DATE_FORMAT(i.invoice_date, '%Y-%m-%d') AS ymd, ${OUTSTANDING_SQL} AS owed

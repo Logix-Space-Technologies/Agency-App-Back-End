@@ -27,7 +27,8 @@ const KIND_LABEL = { shop_dues: "Shop credit", cash_short: "Cash short at settle
 
 // Credit left with shops on the bills this salesperson made, shop by shop.
 const shopCredit = async (db, staffId, onDay = null) => {
-  const found = await openCreditInvoices(db, staffId ? { staffId } : {});
+  // Only bills of settled days: what a shop owes on today's bills counts once the day is settled.
+  const found = await openCreditInvoices(db, { ...(staffId ? { staffId } : {}), settledOnly: true });
   const open = onDay ? found.filter((r) => onDay(r.ymd)) : found;
   const byShop = new Map();
   for (const r of open) {
