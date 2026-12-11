@@ -1084,7 +1084,8 @@ GROUP BY
     }
     const creditRows = rows.filter((r) => Math.abs(Number(r.credit)) > 0.004); // bills with nothing owed are listed but do not change the totals
     const all = [...creditRows, ...appRows];
-    const listed = [...rows, ...appRowsAll].sort((x, y) => new Date(y.DateofTransaction) - new Date(x.DateofTransaction));
+    // Empty marketing entries (nothing billed, nothing paid) are left out of the list; days and bills with a figure stay, owed or not.
+    const listed = [...rows.filter((r) => Math.abs(Number(r.TotalAmount)) > 0.004 || Math.abs(Number(r.AmountPaid)) > 0.004 || Math.abs(Number(r.credit)) > 0.004), ...appRowsAll].sort((x, y) => new Date(y.DateofTransaction) - new Date(x.DateofTransaction));
     const pageRows = listed.slice(offset, offset + Number(limit));
     const info = creditInfo[0]
       ? { ...creditInfo[0] }
