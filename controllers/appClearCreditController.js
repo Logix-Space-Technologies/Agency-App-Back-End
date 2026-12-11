@@ -86,18 +86,24 @@ const shopBills = async (db, cutoff) => {
 
 // What would be cleared for every salesperson. `db` may be a transaction connection.
 const plan = async (db, cutoff, includeShops = false) => {
-  const [due, held] = await Promise.all([waive.allShortages(db), heldPayments(db, null)]);
+  // Everything is read once for all salespeople (not once per salesperson), so this stays quick with many people and records.
+  const [due, held, extra, shops] = await Promise.all([
+    waive.allShortages(db), heldPayments(db, null), waive.allExtraPaid(db), includeShops ? shopBills(db, cutoff) : Promise.resolve([]),
+  ]);
+  const owedItems = due.filter((x) => x.owed > 0.004);
   const ids = new Set();
-  due.filter((x) => x.owed > 0.004 && x.date <= cutoff).forEach((x) => ids.add(x.staff_id));
+  owedItems.filter((x) => x.date <= cutoff).forEach((x) => ids.add(x.staff_id));
   const heldOld = held.filter((p) => p.paid_date <= cutoff);
   heldOld.forEach((p) => ids.add(p.staff_id));
-  const shops = includeShops ? await shopBills(db, cutoff) : [];
   shops.forEach((b) => ids.add(b.staff_id));
   const [names] = ids.size ? await db.query("SELECT user_id, name FROM users WHERE user_id IN (?)", [[...ids]]) : [[]];
   const nameOf = new Map(names.map((u) => [u.user_id, u.name]));
   const rows = [];
   for (const sid of ids) {
-    const d = await waive.officeDue(db, sid);
+    // The same figures a single waive-off uses: unpaid lines, less money paid extra on other days.
+    const mine = owedItems.filter((x) => x.staff_id === sid);
+    const excessAmt = extra[sid] || 0;
+    const d = { items: mine, excess: excessAmt, net: Math.max(0, money(mine.reduce((t, x) => t + x.owed, 0) - excessAmt)) };
     const old = d.items.filter((x) => x.date <= cutoff).sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0) || (a.kind === "cash_short" ? -1 : 0));
     // Paid-extra money offsets credit, so no more than the net can be waived off (same rule as a single waive-off).
     let left = d.net;
