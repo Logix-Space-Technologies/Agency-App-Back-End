@@ -1,4 +1,5 @@
 const crypto = require("crypto");
+const { versionsFor } = require("../utils/appVersionSeen");
 const pool = require("../config/db");
 const { purgeOldAppLogs, RETENTION_DAYS } = require("../utils/appLog");
 const { logUserActivity } = require("../utils/logUserActivity");
@@ -142,7 +143,8 @@ exports.listStaff = async (req, res) => {
     for (const a of assignments) {
       (byStaff[a.staff_id] = byStaff[a.staff_id] || []).push({ route_id: a.route_id, route_name: a.route_name });
     }
-    res.json({ staff: staff.map((s) => ({ ...s, routes: byStaff[s.user_id] || [] })) });
+    const versions = await versionsFor(pool, staff.map((s) => s.user_id));
+    res.json({ staff: staff.map((s) => ({ ...s, routes: byStaff[s.user_id] || [], app_version: versions.get(s.user_id) || null })) });
   } catch (error) {
     console.error("listStaff error:", error);
     res.status(500).json({ message: "Could not load staff" });
