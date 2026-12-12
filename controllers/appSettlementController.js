@@ -870,6 +870,7 @@ exports.overview = async (req, res) => {
       .map((r) => ({
         ...r,
         app_outdated: !!(versions.get(r.staff_id) && versions.get(r.staff_id).outdated),
+        app_version: versions.get(r.staff_id) ? { version: versions.get(r.staff_id).version, build: versions.get(r.staff_id).build, last_seen: versions.get(r.staff_id).last_seen, latest_version: versions.get(r.staff_id).latest_version } : null,
         staff_name: names.get(r.staff_id) || `#${r.staff_id}`,
         left: Math.max(0, r.allocated - r.sold),
         balance: Math.max(0, r.allocated - r.sold) - r.damaged,
