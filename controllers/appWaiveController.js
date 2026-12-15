@@ -256,15 +256,17 @@ exports.myCredits = async (req, res) => {
       const d = String(day || "").slice(0, 10);
       return (!from || d >= from) && (!to || d <= to);
     };
-    const [due, shop, history, extraAll] = await Promise.all([
+    const [due, shop, history, extraAll, held] = await Promise.all([
       officeDue(pool, staffId), shopCredit(pool, staffId, from || to ? inRange : null), historyRows(pool, { staffId, limit: 60 }), extraPaidItems(pool, staffId),
+      heldCash(pool, staffId, from || to ? inRange : null),
     ]);
     const items = due.items.filter((s) => inRange(s.date));
     const extraItems = extraAll.filter((e) => inRange(e.date)).sort((a, b) => (a.date < b.date ? 1 : -1));
     const gross = money(items.reduce((t, s) => t + s.owed, 0));
     const excess = money(extraItems.reduce((t, e) => t + e.amount, 0));
-    // The salesperson's whole credit: short and bills (less paid extra) and the money still with the shops they billed.
-    const balance = money(gross - excess + shop.total);
+    // The salesperson's whole credit: short and bills (less paid extra), the money still with the shops they billed, and the
+    // money taken from shops after the day's settlement that the office has not received yet. Same sum as the office's View Credit.
+    const balance = money(gross - excess + shop.total + held.total);
     const waivedHistory = history.filter((h) => !h.reversed && inRange(h.created_at)).map((h) => ({
       batch_id: h.batch_id, label: h.label, shop_name: h.shop_name, amount: h.amount, reason: h.reason, created_at: h.created_at, created_by: h.created_by,
     }));
@@ -278,6 +280,7 @@ exports.myCredits = async (req, res) => {
         extra_items: extraItems.map((e) => ({ kind: e.kind, settlement_id: e.settlement_id, invoice_no: e.invoice_no, date: e.date, amount: e.amount })),
       },
       shop: { total: shop.total, shops: shop.shops.map((s) => ({ shop_id: s.shop_id, shop_name: s.shop_name, route_name: s.route_name, owed: s.owed, bills: s.invoices, oldest: s.oldest })) },
+      in_hand: { total: held.total, items: held.payments.map((p) => ({ shop_name: p.shop_name, date: p.paid_date, amount: p.total })) },
       waived: { total: money(waivedHistory.reduce((t, h) => t + h.amount, 0)), items: waivedHistory },
     });
   } catch (error) {
