@@ -3219,6 +3219,15 @@ exports.deleteAllDirectSaleProducts = async (req, res) => {
 
   // };    
 
+// Staff / product choices on the statistics page: one id, a list of ids, or "all" / nothing (= everyone). Returns the ids to filter by.
+const idList = (v) =>
+  (Array.isArray(v) ? v : [v])
+    .filter((x) => x !== undefined && x !== null && x !== "" && x !== "all" && x !== "all_product")
+    .map(Number)
+    .filter(Number.isFinite);
+const chosenStaff = (b) => idList(b.selectedUsers !== undefined ? b.selectedUsers : b.selectedUser);
+const chosenProducts = (b) => idList(b.selectedProducts !== undefined ? b.selectedProducts : b.selectedProduct);
+
 // Statistics page: one call returns everything the page shows (totals, comparison with the previous period,
 // day-wise, product-wise, staff-wise, weekday, brand, category and sale-type figures) for the chosen
 // dates, staff and product. The old keys (salesQtyDetails, productSold, userWiseSales) are still returned.
@@ -3229,7 +3238,7 @@ const round2 = (v) => Math.round(num(v) * 100) / 100;
 
 exports.viewSalesData = async (req, res) => {
   try {
-    const { selectedUser, selectedProduct, startDate, endDate } = req.body;
+    const { startDate, endDate } = req.body;
     if (!startDate) {
       return res.status(400).json({ error: "Start date is required." });
     }
@@ -3251,13 +3260,15 @@ exports.viewSalesData = async (req, res) => {
 
     const filters = [];
     const filterParams = [];
-    if (selectedUser && selectedUser !== "all") {
-      filters.push("s.marketing_staff_id = ?");
-      filterParams.push(selectedUser);
+    const staffIds = chosenStaff(req.body);
+    const productIds = chosenProducts(req.body);
+    if (staffIds.length) {
+      filters.push("s.marketing_staff_id IN (?)");
+      filterParams.push(staffIds);
     }
-    if (selectedProduct && selectedProduct !== "all_product" && selectedProduct !== "all") {
-      filters.push("s.product_id = ?");
-      filterParams.push(selectedProduct);
+    if (productIds.length) {
+      filters.push("s.product_id IN (?)");
+      filterParams.push(productIds);
     }
     const where = ["s.sale_date BETWEEN ? AND ?", "s.isActive = 1", ...filters].join(" AND ");
     const params = (from, to) => [from, to, ...filterParams];
@@ -3370,10 +3381,12 @@ exports.viewSalesData = async (req, res) => {
 // 1. Fetch Sales Quantity Details
 exports.getSalesQtyDetailsForPrint = async (req, res) => {
   try {
-    const { selectedUser, selectedProduct, startDate, endDate } = req.body;
+    const { startDate, endDate } = req.body;
     if (!startDate || !endDate) {
       return res.status(400).json({ error: "Start and end dates are required." });
     }
+    const staffIds = chosenStaff(req.body);
+    const productIds = chosenProducts(req.body);
 
     let query = `
       SELECT DATE_FORMAT(sale_date, '%Y-%m-%d') AS saleDate,
@@ -3384,14 +3397,14 @@ exports.getSalesQtyDetailsForPrint = async (req, res) => {
     `;
     let params = [startDate, endDate];
 
-    if (selectedUser !== "all") {
-      query += " AND marketing_staff_id = ?";
-      params.push(selectedUser);
+    if (staffIds.length) {
+      query += " AND marketing_staff_id IN (?)";
+      params.push(staffIds);
     }
 
-    if (selectedProduct !== "all_product") {
-      query += " AND product_id = ?";
-      params.push(selectedProduct);
+    if (productIds.length) {
+      query += " AND product_id IN (?)";
+      params.push(productIds);
     }
 
     query += `
@@ -3413,50 +3426,28 @@ exports.getSalesQtyDetailsForPrint = async (req, res) => {
 };
 
 
-// 2. Fetch Top Products Sold
+// 2. Fetch Products Sold (for the chosen staff, all staff when none is chosen)
 exports.getProductwiseDetailsForPrint = async (req, res) => {
   try {
-    const { selectedUser, startDate, endDate } = req.body;
+    const { startDate, endDate } = req.body;
     if (!startDate || !endDate) {
       return res.status(400).json({ error: "Start and end dates are required." });
     }
+    const staffIds = chosenStaff(req.body);
+    const productIds = chosenProducts(req.body);
 
-    let query, params = [startDate, endDate];
-
-    if (selectedUser === "all") {
-      query = `
-        SELECT 
-          p.product_id,
-          p.product_name,
-          SUM(s.quantity_sold) AS totalQuantitySold
-        FROM sales s
-        INNER JOIN products p ON s.product_id = p.product_id
-        WHERE s.sale_date BETWEEN ? AND ?
-          AND s.isActive = 1
-        GROUP BY p.product_id
-        ORDER BY totalQuantitySold DESC
-      `;
-    } else {
-      query = `
-        SELECT 
-          p.product_id,
-          p.product_name,
-          u.user_id AS marketing_staff_id,
-          u.name AS marketing_staff_name,
-          SUM(s.quantity_sold) AS totalQuantitySold
-        FROM sales s
-        INNER JOIN products p ON s.product_id = p.product_id
-        INNER JOIN users u ON s.marketing_staff_id = u.user_id
-        WHERE s.sale_date BETWEEN ? AND ?
-          AND s.isActive = 1
-          AND u.user_id = ?
-        GROUP BY p.product_id, u.user_id
-        ORDER BY totalQuantitySold DESC
-      `;
-      params.push(selectedUser);
-    }
-
-    const [productSold] = await pool.query(query, params);
+    const [productSold] = await pool.query(
+      `SELECT p.product_id, p.product_name, SUM(s.quantity_sold) AS totalQuantitySold
+       FROM sales s
+       INNER JOIN products p ON s.product_id = p.product_id
+       WHERE s.sale_date BETWEEN ? AND ?
+         AND s.isActive = 1
+         ${staffIds.length ? "AND s.marketing_staff_id IN (?)" : ""}
+         ${productIds.length ? "AND s.product_id IN (?)" : ""}
+       GROUP BY p.product_id, p.product_name
+       ORDER BY totalQuantitySold DESC`,
+      [startDate, endDate, ...(staffIds.length ? [staffIds] : []), ...(productIds.length ? [productIds] : [])]
+    );
 
     if (productSold.length === 0) {
       return res.status(404).json({ message: "No sales found in this period." });
@@ -3470,31 +3461,28 @@ exports.getProductwiseDetailsForPrint = async (req, res) => {
 };
 
 
-// 3. Fetch User-Wise Sales
+// 3. Fetch User-Wise Sales (for the chosen products, all products when none is chosen)
 exports.getUserwiseDetailsForPrint = async (req, res) => {
   try {
-    const { selectedUser, selectedProduct, startDate, endDate } = req.body;
+    const { startDate, endDate } = req.body;
     if (!startDate || !endDate) {
       return res.status(400).json({ error: "Start and end dates are required." });
     }
+    const staffIds = chosenStaff(req.body);
+    const productIds = chosenProducts(req.body);
 
-    if (selectedUser !== "all") {
-      return res.status(400).json({ error: "User-wise sales only available when selectedUser = 'all'." });
-    }
-
-    const productOnly = selectedProduct && selectedProduct !== "all_product";
-    const query = `
-      SELECT u.user_id, u.name AS userName,
-             SUM(s.quantity_sold) AS totalQuantitySold
-      FROM sales s
-      INNER JOIN users u ON s.marketing_staff_id = u.user_id
-      WHERE s.sale_date BETWEEN ? AND ?
-        AND s.isActive = 1
-        ${productOnly ? "AND s.product_id = ?" : ""}
-      GROUP BY u.user_id, u.name
-      ORDER BY totalQuantitySold DESC
-    `;
-    const [userWiseSales] = await pool.query(query, productOnly ? [startDate, endDate, selectedProduct] : [startDate, endDate]);
+    const [userWiseSales] = await pool.query(
+      `SELECT u.user_id, u.name AS userName, SUM(s.quantity_sold) AS totalQuantitySold
+       FROM sales s
+       INNER JOIN users u ON s.marketing_staff_id = u.user_id
+       WHERE s.sale_date BETWEEN ? AND ?
+         AND s.isActive = 1
+         ${staffIds.length ? "AND s.marketing_staff_id IN (?)" : ""}
+         ${productIds.length ? "AND s.product_id IN (?)" : ""}
+       GROUP BY u.user_id, u.name
+       ORDER BY totalQuantitySold DESC`,
+      [startDate, endDate, ...(staffIds.length ? [staffIds] : []), ...(productIds.length ? [productIds] : [])]
+    );
 
     if (userWiseSales.length === 0) {
       return res.status(404).json({ message: "No user sales found in this period." });
