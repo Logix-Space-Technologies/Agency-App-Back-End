@@ -135,7 +135,7 @@ exports.cashReport = async (req, res) => {
     //   Date objects, for the same reason documented in utils/reconstructStock.js:
     //   converting a DATETIME via .toISOString() on an IST server silently
     //   shifts it by a day.
-    const [transactions] = await pool.query(
+    const [transactionRows] = await pool.query(
       `
             SELECT
                 sch.sales_credit_history_id AS id,
@@ -149,9 +149,15 @@ exports.cashReport = async (req, res) => {
                 fs.AmountPaid,
                 DATE_FORMAT(fs.DateofTransaction, '%Y-%m-%d') AS saleDate,
                 st.sale_type,
-                COALESCE(u.name, c.Name) AS partyName
+                COALESCE(u.name, c.Name) AS partyName,
+                ai.app_invoice_id AS appInvoiceId,
+                ai.staff_id AS appStaffId,
+                DATE_FORMAT(ai.invoice_date, '%Y-%m-%d') AS appBillDate,
+                au.name AS appStaffName
             FROM sales_credit_history sch
             LEFT JOIN final_sale fs ON fs.sale_tracking_Id = sch.sale_tracking_Id
+            LEFT JOIN app_invoices ai ON ai.final_sale_tracking_id = sch.sale_tracking_Id
+            LEFT JOIN users au ON au.user_id = ai.staff_id
             LEFT JOIN (
                 SELECT sale_tracking_Id, MIN(sale_type) AS sale_type
                 FROM sales
@@ -169,6 +175,74 @@ exports.cashReport = async (req, res) => {
         `,
       [startDateTime, endDateTime]
     );
+
+    // The phone app books every shop bill as its own sale, so a day's collections would list hundreds of shop bills.
+    // Those are rolled into one line per salesperson per day instead: the day's sale (with its day invoice number) for money
+    // taken at billing, and one line for old dues collected later. Web marketing invoices and direct sales stay as they are.
+    const appRows = transactionRows.filter((t) => t.appInvoiceId);
+    const settlementByDay = new Map();
+    if (appRows.length) {
+      const days = appRows.map((t) => t.appBillDate).sort();
+      const [settlements] = await pool.query(
+        `SELECT staff_id, DATE_FORMAT(settle_date, '%Y-%m-%d') AS day, total_amount, invoice_count, details
+         FROM app_day_settlements WHERE invoice_count > 0 AND settle_date BETWEEN ? AND ?`,
+        [days[0], days[days.length - 1]]
+      );
+      for (const d of settlements) {
+        const key = `${d.staff_id}|${d.day}`;
+        const e = settlementByDay.get(key) || { total: 0, bills: 0, invoices: [] };
+        e.total += Number(d.total_amount) || 0;
+        e.bills += Number(d.invoice_count) || 0;
+        try {
+          const no = JSON.parse(d.details || "{}").invoice_no;
+          if (no) e.invoices.push(no);
+        } catch (e2) { /* a settlement without readable details just has no invoice number */ }
+        settlementByDay.set(key, e);
+      }
+    }
+    const grouped = new Map();
+    const transactions = [];
+    for (const t of transactionRows) {
+      if (!t.appInvoiceId) {
+        transactions.push({ ...t, invoiceTotal: t.TotalAmount === null ? null : Number(t.TotalAmount) });
+        continue;
+      }
+      const payDay = t.creditedDate.slice(0, 10);
+      const atBilling = payDay === t.appBillDate;
+      const key = `${t.appStaffId}|${payDay}|${atBilling ? "sale" : "dues"}`;
+      let g = grouped.get(key);
+      if (!g) {
+        const day = atBilling ? settlementByDay.get(`${t.appStaffId}|${payDay}`) : null;
+        g = {
+          id: `app-${key}`,
+          creditedDate: t.creditedDate,
+          amount: 0, UPI: 0, Cash: 0, Card: 0,
+          invoiceNumber: day && day.invoices.length ? day.invoices.join(", ") : null,
+          invoiceTotal: day ? day.total : null,
+          sale_type: atBilling ? "mobile_app_sales" : "mobile_app_dues_collected",
+          partyName: t.appStaffName,
+          grouped: true,
+          bills: 0,
+          dayBills: day ? day.bills : 0,
+          trackingSeen: new Set(),
+        };
+        grouped.set(key, g);
+        transactions.push(g);
+      }
+      g.amount += Number(t.amount) || 0;
+      g.UPI += Number(t.UPI) || 0;
+      g.Cash += Number(t.Cash) || 0;
+      g.Card += Number(t.Card) || 0;
+      if (t.creditedDate > g.creditedDate) g.creditedDate = t.creditedDate;
+      g.trackingSeen.add(t.appInvoiceId);
+      g.bills = g.trackingSeen.size;
+    }
+    for (const g of grouped.values()) {
+      if (g.dayBills) g.bills = g.dayBills; // the day's whole bill count, not only the bills that had money on them
+      delete g.trackingSeen;
+      delete g.dayBills;
+    }
+    transactions.sort((a, b) => (a.creditedDate < b.creditedDate ? -1 : a.creditedDate > b.creditedDate ? 1 : 0));
 
     // Money paid OUT in the same window: salary, expense vouchers and supplier
     // payments (the same sources the Cash Flow page uses). Purchase bills are
