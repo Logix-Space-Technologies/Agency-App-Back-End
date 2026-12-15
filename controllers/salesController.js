@@ -3234,6 +3234,8 @@ exports.viewSalesData = async (req, res) => {
 
         let userWiseSales = [];
     if (selectedUser === "all") {
+      // Only the chosen product when one is selected (it used to add up every product under the product's name).
+      const productOnly = selectedProduct && selectedProduct !== "all_product";
       const query2 = `
         SELECT u.user_id, u.name AS userName,
                SUM(s.quantity_sold) AS totalQuantitySold
@@ -3241,11 +3243,12 @@ exports.viewSalesData = async (req, res) => {
         INNER JOIN users u ON s.marketing_staff_id = u.user_id
         WHERE s.sale_date BETWEEN ? AND ?
           AND s.isActive = 1
+          ${productOnly ? "AND s.product_id = ?" : ""}
         GROUP BY u.user_id, u.name
         ORDER BY totalQuantitySold DESC
         LIMIT 10
       `;
-      [userWiseSales] = await pool.query(query2, [startDate, endDate]);
+      [userWiseSales] = await pool.query(query2, productOnly ? [startDate, endDate, selectedProduct] : [startDate, endDate]);
     }
 
     return res.json({
@@ -3365,7 +3368,7 @@ exports.getProductwiseDetailsForPrint = async (req, res) => {
 // 3. Fetch User-Wise Sales
 exports.getUserwiseDetailsForPrint = async (req, res) => {
   try {
-    const { selectedUser, startDate, endDate } = req.body;
+    const { selectedUser, selectedProduct, startDate, endDate } = req.body;
     if (!startDate || !endDate) {
       return res.status(400).json({ error: "Start and end dates are required." });
     }
@@ -3374,6 +3377,7 @@ exports.getUserwiseDetailsForPrint = async (req, res) => {
       return res.status(400).json({ error: "User-wise sales only available when selectedUser = 'all'." });
     }
 
+    const productOnly = selectedProduct && selectedProduct !== "all_product";
     const query = `
       SELECT u.user_id, u.name AS userName,
              SUM(s.quantity_sold) AS totalQuantitySold
@@ -3381,10 +3385,11 @@ exports.getUserwiseDetailsForPrint = async (req, res) => {
       INNER JOIN users u ON s.marketing_staff_id = u.user_id
       WHERE s.sale_date BETWEEN ? AND ?
         AND s.isActive = 1
+        ${productOnly ? "AND s.product_id = ?" : ""}
       GROUP BY u.user_id, u.name
       ORDER BY totalQuantitySold DESC
     `;
-    const [userWiseSales] = await pool.query(query, [startDate, endDate]);
+    const [userWiseSales] = await pool.query(query, productOnly ? [startDate, endDate, selectedProduct] : [startDate, endDate]);
 
     if (userWiseSales.length === 0) {
       return res.status(404).json({ message: "No user sales found in this period." });
