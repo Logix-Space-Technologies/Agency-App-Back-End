@@ -3145,6 +3145,14 @@ exports.deleteAllDirectSaleProducts = async (req, res) => {
 
   // };    
 
+// Statistics page: one call returns everything the page shows (totals, comparison with the previous period,
+// day-wise, product-wise, staff-wise, weekday, brand, category and sale-type figures) for the chosen
+// dates, staff and product. The old keys (salesQtyDetails, productSold, userWiseSales) are still returned.
+const dayMs = 24 * 60 * 60 * 1000;
+const toIso = (ms) => new Date(ms).toISOString().slice(0, 10);
+const num = (v) => Number(v) || 0;
+const round2 = (v) => Math.round(num(v) * 100) / 100;
+
 exports.viewSalesData = async (req, res) => {
   try {
     const { selectedUser, selectedProduct, startDate, endDate } = req.body;
@@ -3154,113 +3162,136 @@ exports.viewSalesData = async (req, res) => {
     if (!endDate) {
       return res.status(400).json({ error: "End date is required." });
     }
-
-    let query = `
-    SELECT DATE_FORMAT(sale_date, '%Y-%m-%d') AS saleDate,
-          COALESCE(SUM(quantity_sold), 0) AS totalQuantitySold
-    FROM sales
-    WHERE 
-      sale_date BETWEEN ? AND ?
-      AND isActive = 1
-  `;
-    let params = [startDate, endDate];
-
-    if (selectedUser !== "all") {
-      query += " AND marketing_staff_id = ?";
-      params.push(selectedUser);
+    const startMs = Date.parse(`${startDate}T00:00:00Z`);
+    const endMs = Date.parse(`${endDate}T00:00:00Z`);
+    if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs < startMs) {
+      return res.status(400).json({ error: "Enter a valid date range." });
     }
-
-    if (selectedProduct !== "all_product") {
-      query += " AND product_id = ? ";
-      params.push(selectedProduct);
+    const spanDays = Math.round((endMs - startMs) / dayMs) + 1;
+    if (spanDays > 366) {
+      return res.status(400).json({ error: "Date range should not exceed one year." });
     }
-    query += `
-    GROUP BY DATE_FORMAT(sale_date, '%Y-%m-%d')
-    ORDER BY saleDate`;
-    
-    const [salesQtyDetails] = await pool.query(query, params);
+    // The period of the same length just before this one, to show up / down against.
+    const prevStart = toIso(startMs - spanDays * dayMs);
+    const prevEnd = toIso(startMs - dayMs);
 
-    if (salesQtyDetails.length === 0) {
-      return res.status(404).json({ message: "Sale details not found." });
+    const filters = [];
+    const filterParams = [];
+    if (selectedUser && selectedUser !== "all") {
+      filters.push("s.marketing_staff_id = ?");
+      filterParams.push(selectedUser);
     }
-    //console.log(salesQtyDetails);
-    let query1, params1 = [startDate, endDate];
-
-    if (selectedUser === "all") {
-      // Top products overall
-      query1 = `
-        SELECT 
-            p.product_id,
-            p.product_name,
-            SUM(s.quantity_sold) AS totalQuantitySold
-        FROM sales s
-        INNER JOIN products p ON s.product_id = p.product_id
-        WHERE 
-            s.sale_date BETWEEN ? AND ?
-            AND s.isActive = 1
-        GROUP BY p.product_id
-        ORDER BY totalQuantitySold DESC
-        LIMIT 10
-      `;
-    } else {
-      // Top products for the specific user
-      query1 = `
-        SELECT 
-            p.product_id,
-            p.product_name,
-            u.user_id AS marketing_staff_id,
-            u.name AS marketing_staff_name,
-            SUM(s.quantity_sold) AS totalQuantitySold
-        FROM sales s
-        INNER JOIN products p ON s.product_id = p.product_id
-        INNER JOIN users u ON s.marketing_staff_id = u.user_id
-        WHERE 
-            s.sale_date BETWEEN ? AND ?
-            AND s.isActive = 1
-            AND u.user_id = ?
-        GROUP BY p.product_id, u.user_id
-        ORDER BY totalQuantitySold DESC
-        LIMIT 10
-      `;
-      params1.push(selectedUser);
+    if (selectedProduct && selectedProduct !== "all_product" && selectedProduct !== "all") {
+      filters.push("s.product_id = ?");
+      filterParams.push(selectedProduct);
     }
+    const where = ["s.sale_date BETWEEN ? AND ?", "s.isActive = 1", ...filters].join(" AND ");
+    const params = (from, to) => [from, to, ...filterParams];
 
-    const [productSold] = await pool.query(query1, params1);
+    const totalsSql = `
+      SELECT COALESCE(SUM(s.quantity_sold), 0) AS quantity, COALESCE(SUM(s.amount_received), 0) AS amount,
+             COUNT(DISTINCT s.sale_tracking_Id) AS bills, COUNT(DISTINCT s.sale_date) AS days,
+             COALESCE(SUM(s.damaged_count), 0) AS damaged,
+             COUNT(DISTINCT s.marketing_staff_id) AS staff, COUNT(DISTINCT s.product_id) AS products
+      FROM sales s WHERE ${where}`;
+    const grouped = (select, join, group, order) => `
+      SELECT ${select}, COALESCE(SUM(s.quantity_sold), 0) AS totalQuantitySold, COALESCE(SUM(s.amount_received), 0) AS totalAmount,
+             COUNT(DISTINCT s.sale_tracking_Id) AS bills
+      FROM sales s ${join} WHERE ${where} GROUP BY ${group} ORDER BY ${order}`;
 
+    const [
+      [[cur]],
+      [[prev]],
+      [days],
+      [products],
+      [staff],
+      [weekdays],
+      [brands],
+      [categories],
+      [saleTypes],
+    ] = await Promise.all([
+      pool.query(totalsSql, params(startDate, endDate)),
+      pool.query(totalsSql, params(prevStart, prevEnd)),
+      pool.query(
+        grouped("DATE_FORMAT(s.sale_date, '%Y-%m-%d') AS saleDate", "", "DATE_FORMAT(s.sale_date, '%Y-%m-%d')", "saleDate"),
+        params(startDate, endDate)
+      ),
+      pool.query(
+        `SELECT p.product_id, p.product_name, COALESCE(SUM(s.quantity_sold), 0) AS totalQuantitySold,
+                COALESCE(SUM(s.amount_received), 0) AS totalAmount, COUNT(DISTINCT s.sale_tracking_Id) AS bills,
+                COUNT(DISTINCT s.marketing_staff_id) AS staff
+         FROM sales s INNER JOIN products p ON p.product_id = s.product_id
+         WHERE ${where} GROUP BY p.product_id, p.product_name ORDER BY totalQuantitySold DESC`,
+        params(startDate, endDate)
+      ),
+      pool.query(
+        `SELECT u.user_id, u.name AS userName, COALESCE(SUM(s.quantity_sold), 0) AS totalQuantitySold,
+                COALESCE(SUM(s.amount_received), 0) AS totalAmount, COUNT(DISTINCT s.sale_tracking_Id) AS bills,
+                COUNT(DISTINCT s.sale_date) AS days, COUNT(DISTINCT s.product_id) AS products
+         FROM sales s INNER JOIN users u ON u.user_id = s.marketing_staff_id
+         WHERE ${where} GROUP BY u.user_id, u.name ORDER BY totalQuantitySold DESC`,
+        params(startDate, endDate)
+      ),
+      pool.query(
+        `SELECT DAYOFWEEK(s.sale_date) AS dow, COALESCE(SUM(s.quantity_sold), 0) AS totalQuantitySold,
+                COALESCE(SUM(s.amount_received), 0) AS totalAmount, COUNT(DISTINCT s.sale_date) AS days
+         FROM sales s WHERE ${where} GROUP BY DAYOFWEEK(s.sale_date) ORDER BY dow`,
+        params(startDate, endDate)
+      ),
+      pool.query(
+        `SELECT b.brand_id AS id, b.brand_name AS name, COALESCE(SUM(s.quantity_sold), 0) AS totalQuantitySold,
+                COALESCE(SUM(s.amount_received), 0) AS totalAmount
+         FROM sales s INNER JOIN products p ON p.product_id = s.product_id INNER JOIN brands b ON b.brand_id = p.brand_id
+         WHERE ${where} GROUP BY b.brand_id, b.brand_name ORDER BY totalQuantitySold DESC`,
+        params(startDate, endDate)
+      ),
+      pool.query(
+        `SELECT c.category_id AS id, c.category_name AS name, COALESCE(SUM(s.quantity_sold), 0) AS totalQuantitySold,
+                COALESCE(SUM(s.amount_received), 0) AS totalAmount
+         FROM sales s INNER JOIN products p ON p.product_id = s.product_id INNER JOIN categories c ON c.category_id = p.category_id
+         WHERE ${where} GROUP BY c.category_id, c.category_name ORDER BY totalQuantitySold DESC`,
+        params(startDate, endDate)
+      ),
+      pool.query(
+        `SELECT s.sale_type AS name, COALESCE(SUM(s.quantity_sold), 0) AS totalQuantitySold,
+                COALESCE(SUM(s.amount_received), 0) AS totalAmount, COUNT(DISTINCT s.sale_tracking_Id) AS bills
+         FROM sales s WHERE ${where} GROUP BY s.sale_type ORDER BY totalQuantitySold DESC`,
+        params(startDate, endDate)
+      ),
+    ]);
 
-    if (productSold.length === 0) {
-      return res.status(404).json({ message: "No sales found in this period." });
-    }
-
-        let userWiseSales = [];
-    if (selectedUser === "all") {
-      // Only the chosen product when one is selected (it used to add up every product under the product's name).
-      const productOnly = selectedProduct && selectedProduct !== "all_product";
-      const query2 = `
-        SELECT u.user_id, u.name AS userName,
-               SUM(s.quantity_sold) AS totalQuantitySold
-        FROM sales s
-        INNER JOIN users u ON s.marketing_staff_id = u.user_id
-        WHERE s.sale_date BETWEEN ? AND ?
-          AND s.isActive = 1
-          ${productOnly ? "AND s.product_id = ?" : ""}
-        GROUP BY u.user_id, u.name
-        ORDER BY totalQuantitySold DESC
-        LIMIT 10
-      `;
-      [userWiseSales] = await pool.query(query2, productOnly ? [startDate, endDate, selectedProduct] : [startDate, endDate]);
-    }
+    const totals = (r) => ({
+      quantity: num(r.quantity),
+      amount: round2(r.amount),
+      bills: num(r.bills),
+      days: num(r.days),
+      damaged: num(r.damaged),
+      staff: num(r.staff),
+      products: num(r.products),
+    });
+    const summary = totals(cur);
+    summary.avgPerDay = spanDays ? round2(summary.quantity / spanDays) : 0;
+    summary.avgPerActiveDay = summary.days ? round2(summary.quantity / summary.days) : 0;
+    summary.avgBillValue = summary.bills ? round2(summary.amount / summary.bills) : 0;
 
     return res.json({
-      salesQtyDetails,
-      productSold,
-      userWiseSales
+      range: { startDate, endDate, days: spanDays, previousStart: prevStart, previousEnd: prevEnd },
+      summary,
+      previous: totals(prev),
+      salesQtyDetails: days,
+      productSold: products,
+      userWiseSales: staff,
+      weekdays,
+      brands,
+      categories,
+      saleTypes,
     });
   } catch (error) {
     console.error("Error fetching sale quantity details:", error);
     res.status(500).json({ error: "Database error" });
   }
 };
+
 
 // 1. Fetch Sales Quantity Details
 exports.getSalesQtyDetailsForPrint = async (req, res) => {
