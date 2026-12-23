@@ -61,6 +61,7 @@
 
 const { getISTDate } = require("./dateUtils");
 const { getStockReset } = require("./stockReset");
+const { ledgerStart, freeByDay } = require("./stockLedger");
 
 // product_id may be a single id, an array of ids, or null/undefined ("all
 // active products"). mysql2 auto-expands an array parameter into IN (...).
@@ -377,6 +378,25 @@ async function reconstructDailyStock(pool, product_id, fromDate, toDate, todayOv
   }
 
   data.sort((a, b) => (a.product_name < b.product_name ? -1 : a.product_name > b.product_name ? 1 : a.date < b.date ? -1 : 1));
+
+  // From the day the ledger started, opening and closing are its own sums: nothing is worked out backwards.
+  const started = await ledgerStart(pool);
+  if (started && toDate >= started) {
+    const ledger = await freeByDay(pool, fromDate, toDate);
+    const running = new Map();
+    for (const r of data) { // sorted by product, then date
+      if (r.date < started) continue;
+      const l = ledger.get(String(r.product_id)) || { before: 0, days: new Map() };
+      if (!running.has(r.product_id)) {
+        let sum = l.before;
+        for (const [day, q] of l.days) if (day < r.date) sum += q;
+        running.set(r.product_id, sum);
+      }
+      r.opening_stock = running.get(r.product_id);
+      r.closing_stock = r.opening_stock + (l.days.get(r.date) || 0);
+      running.set(r.product_id, r.closing_stock);
+    }
+  }
 
   // The day of the reset opens with the counted stock.
   if (reset && fromDate <= reset.date) {

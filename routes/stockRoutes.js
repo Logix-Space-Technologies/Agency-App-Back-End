@@ -13,5 +13,6 @@ router.post('/viewOpeningClosing', viewOpeningClosingStock);
 router.post('/deleteOldStockData', deleteOldStockData);
 router.post('/reconstructedDailyStock', getReconstructedDailyStock);
 router.post('/resetInfo', getResetInfo);
+router.post('/ledger', require('../controllers/stockLedgerController').getLedger);
 
 module.exports = router;
