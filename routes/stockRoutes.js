@@ -1,5 +1,5 @@
 const express = require('express');
-const { viewAllStocks, addStocks, searchStock, deleteStock, stockHistory, saveOpeningClosingBalance, viewOpeningClosingStock, deleteOldStockData, getReconstructedDailyStock} = require('../controllers/stockController');
+const { viewAllStocks, addStocks, searchStock, deleteStock, stockHistory, saveOpeningClosingBalance, viewOpeningClosingStock, deleteOldStockData, getReconstructedDailyStock, getResetInfo} = require('../controllers/stockController');
 const router = express.Router();
 
 
@@ -12,5 +12,6 @@ router.post('/openingClosingStock', saveOpeningClosingBalance);
 router.post('/viewOpeningClosing', viewOpeningClosingStock);
 router.post('/deleteOldStockData', deleteOldStockData);
 router.post('/reconstructedDailyStock', getReconstructedDailyStock);
+router.post('/resetInfo', getResetInfo);
 
 module.exports = router;

@@ -1,4 +1,5 @@
 const pool = require('../config/db');
+const { assertFreeStock, stockRefusal } = require('../utils/stockGuard');
 
 
 // Update product details and price
@@ -549,6 +550,8 @@ exports.addMiscDamagedProduct = async (req, res) => {
     connection = await pool.getConnection();
     await connection.beginTransaction();
 
+    await assertFreeStock(connection, [{ product_id: productId, quantity: Number(damagedQty) }]);
+
     const sql = "INSERT INTO `miscellaneous_damage` (`product_id`, `quantity`, `addedDate`, `addedBy`, `isActive`) VALUES (?,?,NOW(),?,1)";
     const [result] = await connection.execute(sql, [productId, damagedQty,loggedInUserId ]);
 
@@ -563,6 +566,7 @@ exports.addMiscDamagedProduct = async (req, res) => {
     });
   } catch (error) {
     if (connection) await connection.rollback();
+    if (stockRefusal(res, error)) return;
     console.error(error);
     res.status(500).json({ error: "Database error" });
   } finally {

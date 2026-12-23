@@ -1,6 +1,7 @@
 const pool = require("../config/db");
 const puppeteer = require("puppeteer");
 const { reconstructDailyStock } = require("../utils/reconstructStock");
+const { getStockReset, resetNotice } = require("../utils/stockReset");
 
 // Kept in sync manually with src/components/headerInfo.js on the frontend
 const headerInfo = {
@@ -288,6 +289,9 @@ exports.generateDailyStockAuditReport = async (req, res) => {
     if (!date) {
       return res.status(400).json({ error: "date is required" });
     }
+
+    const reset = await getStockReset(pool);
+    if (reset && date < reset.date) return res.status(404).json({ error: resetNotice(reset) });
 
     const idsFilter = Array.isArray(productIds) && productIds.length > 0 ? productIds : null;
     let { data: rows } = await reconstructDailyStock(pool, idsFilter, date, date);

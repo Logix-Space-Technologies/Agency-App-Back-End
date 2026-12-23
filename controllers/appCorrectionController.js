@@ -1,4 +1,5 @@
 const pool = require("../config/db");
+const { saleIsBeforeReset } = require("../utils/stockReset");
 const { logUserActivity } = require("../utils/logUserActivity");
 const { appLog } = require("../utils/appLog");
 const { deletedByAdmin, statusExpr } = require("../utils/appInvoiceStatus");
@@ -222,7 +223,8 @@ exports.deleteBill = async (req, res) => {
 
       // 1. Stock comes back, the sale and its payments leave the books.
       const [lines] = await connection.query("SELECT product_id, quantity_sold FROM sales WHERE sale_tracking_Id = ? AND isActive = 1", [tracking]);
-      for (const l of lines) {
+      const counted = await saleIsBeforeReset(connection, tracking, inv.invoice_date);
+      for (const l of counted ? [] : lines) {
         await connection.query("UPDATE stock SET quantity = quantity + ? WHERE product_id = ? AND isActive = 1", [l.quantity_sold, l.product_id]);
       }
       await connection.query("UPDATE sales SET isActive = 0 WHERE sale_tracking_Id = ?", [tracking]);
@@ -289,7 +291,7 @@ exports.changeItem = async (req, res) => {
   const connection = await pool.getConnection();
   try {
     await ensureTable().catch(() => {});
-    const { assertInStock } = require("../utils/stockGuard");
+    const { assertFreeStock } = require("../utils/stockGuard");
     const invoiceId = Number(req.body.app_invoice_id);
     const itemId = Number(req.body.item_id);
     const newProductId = Number(req.body.new_product_id);
@@ -355,25 +357,28 @@ exports.changeItem = async (req, res) => {
       } catch (e) { /* skip a record that cannot be read */ }
     }
 
-    // Stock: the new item must have the pieces; the old item gets them back.
-    await assertInStock(connection, [{ product_id: newProductId, quantity: qty }]);
-    await connection.query("UPDATE stock SET quantity = quantity + ? WHERE product_id = ? AND isActive = 1", [qty, oldProductId]);
-    await connection.query("UPDATE stock SET quantity = quantity - ? WHERE product_id = ? AND isActive = 1", [qty, newProductId]);
-    const [[oldStock]] = await connection.query("SELECT stock_id FROM stock WHERE product_id = ? AND isActive = 1 ORDER BY stock_id LIMIT 1", [oldProductId]);
-    const [[newStock]] = await connection.query("SELECT stock_id FROM stock WHERE product_id = ? AND isActive = 1 ORDER BY stock_id LIMIT 1", [newProductId]);
-    if (newStock) {
-      const [moved] = oldStock
-        ? await connection.query(
-            "UPDATE stock_History SET stock_Id = ? WHERE ReferenceInvoiceOrSale = ? AND stock_Id = ? AND stock_type = 'sale' AND Qty = ? LIMIT 1",
-            [newStock.stock_id, tracking, oldStock.stock_id, -qty]
-          )
-        : [{ affectedRows: 0 }];
-      if (!moved.affectedRows) {
-        await connection.query(
-          `INSERT INTO stock_History (stock_Id, Qty, stock_type, AddedDate, AddedBy, CreditOrDebit, ReferenceInvoiceOrSale)
-           VALUES (?, ?, 'sale', ?, ?, 'debit', ?)`,
-          [newStock.stock_id, -qty, inv.invoice_date, adminId || 0, tracking]
-        );
+    // A bill from before a stock reset is corrected in the books only; its pieces never move stock.
+    if (!(await saleIsBeforeReset(connection, tracking, inv.invoice_date))) {
+      // Stock: the new item must have the pieces; the old item gets them back.
+      await assertFreeStock(connection, [{ product_id: newProductId, quantity: qty }]);
+      await connection.query("UPDATE stock SET quantity = quantity + ? WHERE product_id = ? AND isActive = 1", [qty, oldProductId]);
+      await connection.query("UPDATE stock SET quantity = quantity - ? WHERE product_id = ? AND isActive = 1", [qty, newProductId]);
+      const [[oldStock]] = await connection.query("SELECT stock_id FROM stock WHERE product_id = ? AND isActive = 1 ORDER BY stock_id LIMIT 1", [oldProductId]);
+      const [[newStock]] = await connection.query("SELECT stock_id FROM stock WHERE product_id = ? AND isActive = 1 ORDER BY stock_id LIMIT 1", [newProductId]);
+      if (newStock) {
+        const [moved] = oldStock
+          ? await connection.query(
+              "UPDATE stock_History SET stock_Id = ? WHERE ReferenceInvoiceOrSale = ? AND stock_Id = ? AND stock_type = 'sale' AND Qty = ? LIMIT 1",
+              [newStock.stock_id, tracking, oldStock.stock_id, -qty]
+            )
+          : [{ affectedRows: 0 }];
+        if (!moved.affectedRows) {
+          await connection.query(
+            `INSERT INTO stock_History (stock_Id, Qty, stock_type, AddedDate, AddedBy, CreditOrDebit, ReferenceInvoiceOrSale)
+             VALUES (?, ?, 'sale', ?, ?, 'debit', ?)`,
+            [newStock.stock_id, -qty, inv.invoice_date, adminId || 0, tracking]
+          );
+        }
       }
     }
     await connection.query("UPDATE sales SET product_id = ?, price_id = ? WHERE sale_id = ?", [newProductId, price[0].price_id, saleRows[0].sale_id]);

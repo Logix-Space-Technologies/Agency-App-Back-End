@@ -1,6 +1,8 @@
 const pool = require("../config/db"); // Assuming your db.js exports the promise pool
 const { getISTTimestamp } = require('../utils/dateUtils');
 const { logUserActivity } = require("../utils/logUserActivity");
+const { getStockReset, isBeforeReset } = require("../utils/stockReset");
+const { assertFreeStock, stockRefusal } = require("../utils/stockGuard");
 // Enhanced purchase controller with all scenarios
 exports.createEnhancedPurchase = async (req, res) => {
   const {
@@ -950,7 +952,7 @@ exports.deletePurchase = async (req, res) => {
 
       // 0 Get purchase details (is_damaged)
       const [purchaseRows] = await connection.execute(
-        "SELECT is_damaged FROM purchase WHERE id = ?",
+        "SELECT is_damaged, DATE_FORMAT(purchase_date, '%Y-%m-%d') AS d, DATE_FORMAT(COALESCE(created, purchase_date), '%Y-%m-%d %H:%i:%s') AS c FROM purchase WHERE id = ?",
         [purchase_id]
       );
 
@@ -959,6 +961,8 @@ exports.deletePurchase = async (req, res) => {
       }
 
       const isDamaged = purchaseRows[0].is_damaged;
+      // A purchase from before a stock reset is already inside the count: deleting it leaves stock alone.
+      const counted = isBeforeReset(await getStockReset(connection), purchaseRows[0].d, purchaseRows[0].c);
 
     // 1️⃣ Soft delete purchase
     const [purchaseResult] = await connection.execute(
@@ -970,8 +974,13 @@ exports.deletePurchase = async (req, res) => {
       throw new Error("Purchase not found");
     }
 
+    // Pieces already sold or allocated cannot be taken out again: stock never goes below zero.
+    if (!counted && isDamaged !== 1) await assertFreeStock(connection, [{ product_id, quantity: Number(quantity) }]);
+
     // 2️⃣ Reduce stock quantity
-    if (isDamaged === 1) {
+    if (counted) {
+      // nothing to take out
+    } else if (isDamaged === 1) {
       // Reduce both quantity and Damage_Qty
       await connection.execute(
         `UPDATE stock 
@@ -1011,6 +1020,7 @@ exports.deletePurchase = async (req, res) => {
 
   } catch (error) {
     if (connection) await connection.rollback();
+    if (stockRefusal(res, error)) return;
     console.error("Delete purchase error:", error);
     res.status(500).json({ error: "Database error" });
 

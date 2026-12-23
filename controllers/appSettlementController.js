@@ -7,6 +7,7 @@ const { OUTSTANDING_SQL, COLLECTED_JOIN } = require("../utils/appDues");
 const { deletedByAdmin } = require("../utils/appInvoiceStatus");
 const { CURRENT_STOCK_SQL } = require("../utils/appStock");
 const { assertFreeStock } = require("../utils/stockGuard");
+const { getStockReset, isBeforeReset, saleIsBeforeReset } = require("../utils/stockReset");
 const { coverWaitingRequests } = require("../utils/appCover");
 const { ensureTable: ensureDuesHandovers, coveredUpTo, heldPayments } = require("../utils/appDuesHeld");
 const { versionsFor } = require("../utils/appVersionSeen");
@@ -130,6 +131,25 @@ const loadDay = async (db, staffId, date, lock = false) => {
     const r = row(m.product_id);
     r.self_taken = Number(m.self_taken);
     r.waiting = Number(m.waiting);
+  }
+  // Pieces on bills made before a stock reset are already inside the counted stock. They need no allocation and no free
+  // stock: they are shown as allocated, so the day settles without asking the store for them again.
+  const reset = await getStockReset(db);
+  if (reset) {
+    const [counted] = await db.query(
+      `SELECT it.product_id, SUM(it.quantity) AS q, SUM(CASE WHEN it.sold_price = 0 THEN it.quantity ELSE 0 END) AS free
+       FROM app_invoice_items it JOIN app_invoices i ON i.app_invoice_id = it.app_invoice_id
+       WHERE i.staff_id = ? AND i.invoice_date = ? AND i.status = 'pending'
+         AND (i.invoice_date < ? OR (i.invoice_date = ? AND i.created_at < ?))
+       GROUP BY it.product_id`,
+      [staffId, date, reset.date, reset.date, reset.at]
+    );
+    for (const c of counted) {
+      const r = row(c.product_id);
+      r.counted = Number(c.q);
+      r.counted_free = Number(c.free);
+      r.allocated += r.counted;
+    }
   }
   const ids = [...byProduct.keys()];
   const names = new Map();
@@ -671,7 +691,7 @@ exports.settleDay = async (req, res) => {
       const delta = l.excess - l.charged;
       await connection.query(
         "UPDATE stock SET quantity = quantity + ?, Damage_Qty = Damage_Qty + ?, Loss_Qty = Loss_Qty + ? WHERE product_id = ? AND isActive = 1",
-        [delta, l.damaged + (l.free || 0), l.loss, l.product_id]
+        [delta, l.damaged + (l.free || 0) - (l.counted_free || 0), l.loss, l.product_id]
       );
       if (delta !== 0) stockDelta.push({ product_id: l.product_id, delta });
     }
@@ -715,7 +735,7 @@ exports.settleDay = async (req, res) => {
 
     // 3. Close the allocation: what was sold comes off the oldest allocation first, like a normal settlement.
     for (const l of lines) {
-      let remaining = l.sold;
+      let remaining = l.sold - (l.counted || 0);
       for (const a of l.alloc_rows) {
         const take = Math.min(a.allocated_quantity, remaining);
         remaining -= take;
@@ -752,6 +772,7 @@ exports.settleDay = async (req, res) => {
       undo: {
         ds_tracking: dsTracking,
         stock_delta: stockDelta,
+        counted_free: Object.fromEntries(lines.filter((l) => l.counted_free > 0).map((l) => [l.product_id, l.counted_free])),
         settle_requested_at: req0.settle_requested_at,
         voucher_ids: voucherIds,
         alloc_before: lines.flatMap((l) => l.alloc_rows.map((a) => ({ daily_stock_id: a.daily_stock_id, allocated_quantity: a.allocated_quantity }))),
@@ -921,6 +942,9 @@ exports.undoDay = async (req, res) => {
       }
     }
 
+    // A day from before a stock reset gets no stock or allocation back: the count replaced both.
+    const countedDay = isBeforeReset(await getStockReset(connection), d.date, d.settled_at);
+
     // 1. The invoices: stock comes back, the sale and its payments leave the books, the invoice is pending again.
     let skippedDeleted = 0;
     for (const inv of d.invoices) {
@@ -931,7 +955,8 @@ exports.undoDay = async (req, res) => {
         "SELECT product_id, quantity_sold FROM sales WHERE sale_tracking_Id = ? AND isActive = 1",
         [inv.tracking_id]
       );
-      for (const l of lines) {
+      const counted = await saleIsBeforeReset(connection, inv.tracking_id, d.date);
+      for (const l of counted ? [] : lines) {
         await connection.query("UPDATE stock SET quantity = quantity + ? WHERE product_id = ? AND isActive = 1", [l.quantity_sold, l.product_id]);
       }
       await connection.query("UPDATE sales SET isActive = 0 WHERE sale_tracking_Id = ?", [inv.tracking_id]);
@@ -949,7 +974,7 @@ exports.undoDay = async (req, res) => {
 
     // 2. Damage and loss go back into usable stock (only what is still recorded: the office may have deleted
     //    that record already, which put it back), and the record that carried them is removed.
-    if (d.undo.ds_tracking) {
+    if (d.undo.ds_tracking && !countedDay) {
       const [shortage] = await connection.query(
         "SELECT product_id, damaged_count, loss_count FROM sales WHERE sale_tracking_Id = ? AND isActive = 1",
         [d.undo.ds_tracking]
@@ -958,7 +983,7 @@ exports.undoDay = async (req, res) => {
         if (i.damaged_count > 0 || i.loss_count > 0) {
           await connection.query(
             "UPDATE stock SET Damage_Qty = GREATEST(0, Damage_Qty - ?), Loss_Qty = GREATEST(0, Loss_Qty - ?) WHERE product_id = ? AND isActive = 1",
-            [i.damaged_count, i.loss_count, i.product_id]
+            [i.damaged_count - ((d.undo.counted_free || {})[i.product_id] || 0), i.loss_count, i.product_id]
           );
         }
       }
@@ -969,12 +994,12 @@ exports.undoDay = async (req, res) => {
       await connection.query("DELETE FROM stock_History WHERE ReferenceInvoiceOrSale = ?", [d.undo.ds_tracking]);
     }
     // Pieces charged to the salesperson go back into stock; extra stock taken back in is taken out again.
-    for (const m of d.undo.stock_delta || []) {
+    for (const m of countedDay ? [] : d.undo.stock_delta || []) {
       await connection.query("UPDATE stock SET quantity = quantity - ? WHERE product_id = ? AND isActive = 1", [m.delta, m.product_id]);
     }
 
     // 3. The allocation is open again with its original quantities.
-    for (const a of d.undo.alloc_before) {
+    for (const a of countedDay ? [] : d.undo.alloc_before) {
       await connection.query(
         "UPDATE daily_stock_allocation SET allocated_quantity = ?, converted_to_sales = 0 WHERE daily_stock_id = ?",
         [a.allocated_quantity, a.daily_stock_id]

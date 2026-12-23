@@ -5,6 +5,7 @@ const { v4: uuidv4 } = require("uuid");
 const { getISTTimestamp, getISTDate, isTooOld, MAX_BACKDATE_DAYS } = require('../utils/dateUtils');
 const { logUserActivity } = require("../utils/logUserActivity");
 const { periodRanges } = require("../utils/periodRanges");
+const { getStockReset, isBeforeReset, saleIsBeforeReset } = require("../utils/stockReset");
 
 exports.fetchDailyDataForPrint = async (req, res) => {
   const { marketing_staff_id, date } = req.body;
@@ -412,7 +413,7 @@ exports.updateSaleExpenses = async (req, res) => {
 // original sale entry stays intact for audit purposes. final_sale.TotalAmount
 // and isSettled are recomputed from the sales rows rather than patched, so
 // they can't drift if this is called more than once.
-const { assertInStock, stockRefusal } = require("../utils/stockGuard");
+const { assertInStock, assertFreeStock, stockRefusal } = require("../utils/stockGuard");
 
 exports.updateSaleItem = async (req, res) => {
   let connection;
@@ -435,7 +436,8 @@ exports.updateSaleItem = async (req, res) => {
     await connection.beginTransaction();
 
     const [existingRows] = await connection.execute(
-      `SELECT sale_id, product_id, price_id, quantity_sold, amount_received, damaged_count, loss_count, sale_tracking_id
+      `SELECT sale_id, product_id, price_id, quantity_sold, amount_received, damaged_count, loss_count, sale_tracking_id,
+              DATE_FORMAT(sale_date, '%Y-%m-%d') AS sale_day
        FROM sales WHERE sale_id = ? AND isActive = 1 FOR UPDATE`,
       [sale_id]
     );
@@ -462,42 +464,50 @@ exports.updateSaleItem = async (req, res) => {
       [newQty, newAmount, newDamaged, newLoss, sale_id]
     );
 
-    if (deltaQty !== 0 || deltaDamaged !== 0 || deltaLoss !== 0) {
-      if (deltaQty > 0) await assertInStock(connection, [{ product_id: existing.product_id, quantity: deltaQty }]);
-      await connection.execute(
-        `UPDATE stock
-         SET quantity = quantity - ?, Damage_Qty = Damage_Qty + ?, Loss_Qty = Loss_Qty + ?
-         WHERE product_id = ? AND isActive = 1`,
-        [deltaQty, deltaDamaged, deltaLoss, existing.product_id]
-      );
-
-      const [stockIdResult] = await connection.execute(
-        "SELECT `stock_id` FROM `stock` WHERE `product_id` = ? AND `price_id` = ? AND `isActive` = 1",
-        [existing.product_id, existing.price_id]
-      );
-
-      if (stockIdResult.length > 0 && deltaQty !== 0) {
-        const addedBy = user_id || (req.user ? req.user.id : 0);
+    // A sale from before a stock reset is corrected in the books only; its pieces never move stock.
+    const counted = await saleIsBeforeReset(connection, existing.sale_tracking_id, existing.sale_day);
+    if (!counted) {
+      if (deltaQty !== 0 || deltaDamaged !== 0 || deltaLoss !== 0) {
+        if (dsa_id) {
+          if (deltaQty > 0) await assertInStock(connection, [{ product_id: existing.product_id, quantity: deltaQty }]);
+        } else {
+          await assertFreeStock(connection, [{ product_id: existing.product_id, quantity: deltaQty + deltaDamaged }]);
+        }
         await connection.execute(
-          "INSERT INTO `stock_History`(`stock_Id`, `Qty`, `stock_type`, `AddedDate`, `AddedBy`, `CreditOrDebit`, `ReferenceInvoiceOrSale`) VALUES (?, ?, ?, ?, ?, ?, ?)",
-          [
-            stockIdResult[0].stock_id,
-            -deltaQty,
-            "sale_edit",
-            getISTDate(),
-            addedBy,
-            deltaQty > 0 ? "debit" : "credit",
-            existing.sale_tracking_id,
-          ]
+          `UPDATE stock
+           SET quantity = quantity - ?, Damage_Qty = Damage_Qty + ?, Loss_Qty = Loss_Qty + ?
+           WHERE product_id = ? AND isActive = 1`,
+          [deltaQty, deltaDamaged, deltaLoss, existing.product_id]
+        );
+
+        const [stockIdResult] = await connection.execute(
+          "SELECT `stock_id` FROM `stock` WHERE `product_id` = ? AND `price_id` = ? AND `isActive` = 1",
+          [existing.product_id, existing.price_id]
+        );
+
+        if (stockIdResult.length > 0 && deltaQty !== 0) {
+          const addedBy = user_id || (req.user ? req.user.id : 0);
+          await connection.execute(
+            "INSERT INTO `stock_History`(`stock_Id`, `Qty`, `stock_type`, `AddedDate`, `AddedBy`, `CreditOrDebit`, `ReferenceInvoiceOrSale`) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+              stockIdResult[0].stock_id,
+              -deltaQty,
+              "sale_edit",
+              getISTDate(),
+              addedBy,
+              deltaQty > 0 ? "debit" : "credit",
+              existing.sale_tracking_id,
+            ]
+          );
+        }
+      }
+
+      if (dsa_id && deltaQty !== 0) {
+        await connection.execute(
+          `UPDATE daily_stock_allocation SET allocated_quantity = allocated_quantity - ? WHERE daily_stock_id = ?`,
+          [deltaQty, dsa_id]
         );
       }
-    }
-
-    if (dsa_id && deltaQty !== 0) {
-      await connection.execute(
-        `UPDATE daily_stock_allocation SET allocated_quantity = allocated_quantity - ? WHERE daily_stock_id = ?`,
-        [deltaQty, dsa_id]
-      );
     }
 
     const [[{ totalAmount } = { totalAmount: 0 }]] = await connection.execute(
@@ -1605,11 +1615,15 @@ exports.addDirectSales = async (req, res) => {
       console.log(sale_id);
 
       // Update stock: a sale cannot take more than the system has (damaged pieces come back, so only the rest leaves)
-      await assertInStock(connection, [{ product_id, quantity: Number(quantity) - (Number(damaged_quantity) || 0) }]);
-      await connection.execute(
-        `UPDATE stock SET quantity = quantity + ? - ?, Damage_Qty= Damage_Qty + ? WHERE  product_id = ?`,
-        [damaged_quantity, quantity, damaged_quantity, product_id]
-      );
+      // A sale dated before a stock reset was already out of the store when it was counted.
+      const counted = isBeforeReset(await getStockReset(connection), date, null);
+      if (!counted) {
+        await assertFreeStock(connection, [{ product_id, quantity: Number(quantity) }]);
+        await connection.execute(
+          `UPDATE stock SET quantity = quantity + ? - ?, Damage_Qty= Damage_Qty + ? WHERE  product_id = ?`,
+          [damaged_quantity, quantity, damaged_quantity, product_id]
+        );
+      }
 
 
       const [stockIdResult] = await connection.execute(
@@ -1617,7 +1631,7 @@ exports.addDirectSales = async (req, res) => {
         [product_id]
       );
 
-      if (stockIdResult.length > 0) {
+      if (!counted && stockIdResult.length > 0) {
         const stock_Id = stockIdResult[0].stock_id;
         //const addedDate = new Date();
         const addedBy = req.user ? req.user.id : 0;
@@ -2025,42 +2039,47 @@ exports.addSalesFromDailyAllocation = async (req, res) => {
       const newSaleId = insertResult.insertId;
       console.log("New sale created with ID:", newSaleId);
 
-      await assertInStock(connection, [{ product_id, quantity: quantity_sold }]);
-      await connection.execute(
-        `UPDATE stock
-                 SET quantity = quantity - ? , Damage_Qty=Damage_Qty + ? , Loss_Qty = Loss_Qty + ?
-                 WHERE product_id = ? AND isActive = 1`,
-        [quantity_sold, damaged_count, loss_count, product_id]
-      );
-
-      const [stockIdResult] = await connection.execute(
-        "SELECT `stock_id` FROM `stock` WHERE `product_id` = ? AND `price_id` = ? AND `isActive` = 1",
-        [product_id, price_id]
-      );
-
-      if (stockIdResult.length > 0) {
-        const stock_Id = stockIdResult[0].stock_id;
-        //const addedDate = new Date();
-        const addedBy = req.user ? req.user.id : 0;
-        const creditOrDebit = "debit";
-        const referenceInvoiceOrSale = newSaleId;
-
+      // A sale dated before a stock reset was already out of the store when it was counted.
+      if (!isBeforeReset(await getStockReset(connection), String(sale_date), null)) {
+        const own = allocationMap[product_id] ? Number(allocationMap[product_id].allocated_quantity) : 0;
+        await assertInStock(connection, [{ product_id, quantity: quantity_sold }]);
+        await assertFreeStock(connection, [{ product_id, quantity: Number(quantity_sold) + (Number(damaged_count) || 0) + (Number(loss_count) || 0) - own }]);
         await connection.execute(
-          "INSERT INTO `stock_History`(`stock_Id`, `Qty`, `stock_type`, `AddedDate`, `AddedBy`, `CreditOrDebit`, `ReferenceInvoiceOrSale`) VALUES (?, ?, ?, ?, ?, ?, ?)",
-          [
-            stock_Id,
-            -quantity_sold,
-            "sale",
-            addedDate,
-            addedBy,
-            creditOrDebit,
-            sale_tracking_id,
-          ]
+          `UPDATE stock
+                   SET quantity = quantity - ? , Damage_Qty=Damage_Qty + ? , Loss_Qty = Loss_Qty + ?
+                   WHERE product_id = ? AND isActive = 1`,
+          [quantity_sold, damaged_count, loss_count, product_id]
         );
-      } else {
-        console.warn(
-          `No active stock found for product_id: ${product_id} and price_id: ${price_id} to record in stock history.`
+
+        const [stockIdResult] = await connection.execute(
+          "SELECT `stock_id` FROM `stock` WHERE `product_id` = ? AND `price_id` = ? AND `isActive` = 1",
+          [product_id, price_id]
         );
+
+        if (stockIdResult.length > 0) {
+          const stock_Id = stockIdResult[0].stock_id;
+          //const addedDate = new Date();
+          const addedBy = req.user ? req.user.id : 0;
+          const creditOrDebit = "debit";
+          const referenceInvoiceOrSale = newSaleId;
+
+          await connection.execute(
+            "INSERT INTO `stock_History`(`stock_Id`, `Qty`, `stock_type`, `AddedDate`, `AddedBy`, `CreditOrDebit`, `ReferenceInvoiceOrSale`) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+              stock_Id,
+              -quantity_sold,
+              "sale",
+              addedDate,
+              addedBy,
+              creditOrDebit,
+              sale_tracking_id,
+            ]
+          );
+        } else {
+          console.warn(
+            `No active stock found for product_id: ${product_id} and price_id: ${price_id} to record in stock history.`
+          );
+        }
       }
 
       await connection.execute(
@@ -2173,18 +2192,21 @@ exports.addSales = async (req, res) => {
 
     const newSaleId = saleResult.insertId;
 
-    // Update stock
-    await assertInStock(connection, [{ product_id, quantity: quantity_sold }]);
-    const [stockUpdateResult] = await connection.execute(
-      "UPDATE stock SET quantity = quantity - ? WHERE product_id = ? AND price_id = ? AND `isActive`=1",
-      [quantity_sold, product_id, price_id]
-    );
+    // Update stock (not for a sale dated before a stock reset: the count already left it out)
+    const counted = isBeforeReset(await getStockReset(connection), String(sale_date), null);
+    if (!counted) {
+      await assertFreeStock(connection, [{ product_id, quantity: quantity_sold }]);
+      const [stockUpdateResult] = await connection.execute(
+        "UPDATE stock SET quantity = quantity - ? WHERE product_id = ? AND price_id = ? AND `isActive`=1",
+        [quantity_sold, product_id, price_id]
+      );
 
-    if (stockUpdateResult.affectedRows === 0) {
-      await connection.rollback();
-      return res
-        .status(404)
-        .json({ error: "Stock not found for the given product and price." });
+      if (stockUpdateResult.affectedRows === 0) {
+        await connection.rollback();
+        return res
+          .status(404)
+          .json({ error: "Stock not found for the given product and price." });
+      }
     }
 
     // Get stock ID for history
@@ -2193,7 +2215,7 @@ exports.addSales = async (req, res) => {
       [product_id, price_id]
     );
 
-    if (stockIdResult.length > 0) {
+    if (!counted && stockIdResult.length > 0) {
       const stock_Id = stockIdResult[0].stock_id;
 
       const addedDate = new Date();
@@ -2866,7 +2888,7 @@ exports.submitAllProductReturns = async (req, res) => {
         );
       }
       // The replacement piece given to the customer comes out of good stock, so there has to be one.
-      if (damaged_replacement_quantity > 0) await assertInStock(connection, [{ product_id, quantity: damaged_replacement_quantity }]);
+      if (damaged_replacement_quantity > 0) await assertFreeStock(connection, [{ product_id, quantity: damaged_replacement_quantity }]);
       if (damaged_refund_quantity > 0 || damaged_replacement_quantity > 0) {
         let damaged_count =
           damaged_refund_quantity + damaged_replacement_quantity;
@@ -3021,6 +3043,7 @@ exports.deleteDirectSaleProduct = async (req, res) => {
     
     await connection.beginTransaction();
     const dayRecord = await isDayShortageRecord(connection, sale_tracking_id);
+    const counted = await saleIsBeforeReset(connection, sale_tracking_id);
 
     const [result] =  await connection.execute(
           "UPDATE `sales` SET `isActive` = 0 WHERE `product_id`= ? AND `sale_tracking_Id`=?",
@@ -3035,11 +3058,14 @@ exports.deleteDirectSaleProduct = async (req, res) => {
           [product_id, sale_tracking_id]
         );
         const { quantity_sold, amount_received, damaged_count, loss_count } = product[0] ?? {};
-        if (dayRecord) await putBackDamageAndLoss(connection, product_id, damaged_count, loss_count);
-        const [stockUpdate] =  await connection.execute(
-            "UPDATE `stock` SET quantity = quantity +  ? WHERE `product_id` = ?",
-            [quantity_sold, product_id]
-        );
+        // A sale from before a stock reset leaves the books only; its pieces never come back into stock.
+        if (!counted) {
+          if (dayRecord) await putBackDamageAndLoss(connection, product_id, damaged_count, loss_count);
+          await connection.execute(
+              "UPDATE `stock` SET quantity = quantity +  ? WHERE `product_id` = ?",
+              [quantity_sold, product_id]
+          );
+        }
         const [finalSaleUpdate] =  await connection.execute(
             "UPDATE `final_sale` SET TotalAmount = TotalAmount - ? WHERE `sale_tracking_Id`= ?",
             [amount_received, sale_tracking_id]
@@ -3111,6 +3137,7 @@ exports.deleteAllDirectSaleProducts = async (req, res) => {
     connection = await pool.getConnection();
     await connection.beginTransaction();
     const dayRecord = await isDayShortageRecord(connection, sale_tracking_id);
+    const counted = await saleIsBeforeReset(connection, sale_tracking_id);
 
     //Update final_sale
     const [result] = await connection.execute(
@@ -3145,7 +3172,7 @@ exports.deleteAllDirectSaleProducts = async (req, res) => {
     await Promise.all(
       products.map(({ product_id, quantity_sold, damaged_count, loss_count }) =>
         (async () => {
-          if (dayRecord) await putBackDamageAndLoss(connection, product_id, damaged_count, loss_count);
+          if (dayRecord && !counted) await putBackDamageAndLoss(connection, product_id, damaged_count, loss_count);
           // Update sales
           await connection.execute(
             "UPDATE `sales` SET `isActive` = 0 WHERE `sale_tracking_Id` = ? AND `product_id` = ?",
@@ -3153,7 +3180,7 @@ exports.deleteAllDirectSaleProducts = async (req, res) => {
           );
 
           // Update stock
-          await connection.execute(
+          if (!counted) await connection.execute(
             "UPDATE `stock` SET quantity = quantity + ? WHERE `product_id` = ?",
             [quantity_sold, product_id]
           );
