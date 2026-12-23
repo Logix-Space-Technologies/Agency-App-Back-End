@@ -60,6 +60,7 @@
 // deleteDailyStockAllocation).
 
 const { getISTDate } = require("./dateUtils");
+const { getStockReset } = require("./stockReset");
 
 // product_id may be a single id, an array of ids, or null/undefined ("all
 // active products"). mysql2 auto-expands an array parameter into IN (...).
@@ -360,6 +361,11 @@ async function reconstructDailyStock(pool, product_id, fromDate, toDate, todayOv
   // else in this codebase (stockController.js, the deprecated cron scripts).
   const today = todayOverride || getISTDate();
 
+  // Nothing before a stock reset is replayed: the count broke the chain, so those days would come out wrong or negative.
+  const reset = await getStockReset(pool);
+  if (reset && toDate < reset.date) return { data: [], stockReset: reset };
+  if (reset && fromDate < reset.date) fromDate = reset.date;
+
   const stockMap = await getCurrentStockMap(pool, product_id);
   const changesMap = await getDailyChangesMap(pool, product_id, fromDate, today);
 
@@ -372,7 +378,16 @@ async function reconstructDailyStock(pool, product_id, fromDate, toDate, todayOv
 
   data.sort((a, b) => (a.product_name < b.product_name ? -1 : a.product_name > b.product_name ? 1 : a.date < b.date ? -1 : 1));
 
-  return { data };
+  // The day of the reset opens with the counted stock.
+  if (reset && fromDate <= reset.date) {
+    const [counts] = await pool.query("SELECT product_id, stock_count FROM stock_reset WHERE reset_at = ?", [reset.at]);
+    const counted = new Map(counts.map((c) => [String(c.product_id), Number(c.stock_count)]));
+    for (const r of data) {
+      if (r.date === reset.date && counted.has(String(r.product_id))) r.opening_stock = counted.get(String(r.product_id));
+    }
+  }
+
+  return { data, stockReset: reset };
 }
 
 module.exports = { reconstructDailyStock, toDateStr, addDays };

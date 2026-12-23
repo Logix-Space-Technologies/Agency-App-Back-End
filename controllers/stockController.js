@@ -1,6 +1,7 @@
 const pool = require('../config/db');
 const { getISTTimestamp, getISTDate } = require('../utils/dateUtils');
 const { reconstructDailyStock } = require('../utils/reconstructStock');
+const { getStockReset, resetNotice } = require('../utils/stockReset');
 
 // View all stocks with complete information
 exports.viewAllStocks = async (req, res) => {
@@ -383,6 +384,9 @@ exports.saveOpeningClosingBalance = async (req, res) => {
       return res.json({ message: "No active products found" });
     }
 
+    // A closing balance from before a stock reset is not carried over.
+    const reset = await getStockReset(pool);
+
     for (const product of products) {
       const productId = product.product_id;
 
@@ -393,10 +397,11 @@ exports.saveOpeningClosingBalance = async (req, res) => {
         FROM opening_closing_balance
         WHERE product_id = ?
         AND date < ?
+        AND date >= ?
         ORDER BY date DESC
         LIMIT 1
         `,
-        [productId, today]
+        [productId, today, reset ? reset.date : '1000-01-01']
       );
 
       let openingStock = 0;
@@ -551,6 +556,11 @@ exports.viewOpeningClosingStock = async (req, res) => {
       WHERE 1=1
     `;
     const queryParams = [];
+    const reset = await getStockReset(pool);
+    if (reset) {
+      query += ` AND DATE(ocb.date) >= ?`;
+      queryParams.push(reset.date);
+    }
     //const queryParams = [product_id];
     // --- Optional Date Range ---
     if (product_id ) {
@@ -579,6 +589,17 @@ exports.viewOpeningClosingStock = async (req, res) => {
 };
 
 
+// When the store's stock was last reset to a count, for the screens that show past days.
+exports.getResetInfo = async (req, res) => {
+  try {
+    const reset = await getStockReset(pool);
+    res.json(reset ? { date: reset.date, at: reset.at, notice: resetNotice(reset) } : {});
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: "Database error" });
+  }
+};
+
 // NEW, additive endpoint: computes day-wise opening/closing stock on demand,
 // directly from purchase/sales/miscellaneous_damage history, with no dependency
 // on the opening_closing_balance table or any cron job. Does not replace or
@@ -597,14 +618,14 @@ exports.getReconstructedDailyStock = async (req, res) => {
       return res.status(400).json({ error: "fromDate cannot be after toDate" });
     }
 
-    const { data } = await reconstructDailyStock(
+    const { data, stockReset } = await reconstructDailyStock(
       pool,
       product_id || null,
       fromDate,
       toDate
     );
 
-    res.json({ data });
+    res.json({ data, notice: stockReset && fromDate <= stockReset.date ? resetNotice(stockReset) : null });
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: "Database error" });

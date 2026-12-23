@@ -2,6 +2,7 @@ const { getISTTimestamp, getISTDate } = require("./dateUtils");
 const { postAllocation } = require("./appDues");
 const crypto = require("crypto");
 const { assertInStock } = require("./stockGuard");
+const { getStockReset, isBeforeReset } = require("./stockReset");
 
 const trackingId = () => crypto.randomBytes(8).toString("base64url").replace(/[-_]/g, "x").slice(0, 10);
 
@@ -36,8 +37,11 @@ const postInvoiceTx = async (connection, invoiceId, adminId, { checkAllocation =
   const [items] = await connection.query("SELECT * FROM app_invoice_items WHERE app_invoice_id = ?", [invoiceId]);
   if (!shop || items.length === 0) throw new Error("Invoice has no shop or items");
 
+  // A bill made before the stock was reset to a count is already inside that count: it never moves stock.
+  const counted = isBeforeReset(await getStockReset(connection), inv.invoice_date_text, inv.created_text);
+
   // Nothing is sold without stock: what the invoice sells has to be in the system stock (free replacements leave as damage).
-  await assertInStock(connection, items.filter((it) => Number(it.sold_price) !== 0).map((it) => ({ product_id: it.product_id, quantity: it.quantity })));
+  if (!counted) await assertInStock(connection, items.filter((it) => Number(it.sold_price) !== 0).map((it) => ({ product_id: it.product_id, quantity: it.quantity })));
 
   // The shop becomes a normal customer the first time one of its invoices is settled.
   let customerId = shop.customer_id;
@@ -99,6 +103,7 @@ const postInvoiceTx = async (connection, invoiceId, adminId, { checkAllocation =
       [inv.staff_id, it.product_id, it.price_id, it.quantity, it.line_total, tracking, saleDate, settledFlag,
        Number(it.sold_price) > 0 && Number(it.sold_price) !== Number(it.system_price) ? 1 : 0]
     );
+    if (counted) continue;
     await connection.query("UPDATE stock SET quantity = quantity - ? WHERE product_id = ?", [it.quantity, it.product_id]);
     const [stockRows] = await connection.query("SELECT stock_id FROM stock WHERE product_id = ? AND isActive = 1", [it.product_id]);
     if (stockRows[0]) {

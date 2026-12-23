@@ -13,7 +13,8 @@
 const pool = require("../config/db");
 const { getISTTimestamp } = require("../utils/dateUtils");
 const { logUserActivity } = require("../utils/logUserActivity");
-const { assertInStock, stockRefusal } = require("../utils/stockGuard");
+const { assertFreeStock, stockRefusal } = require("../utils/stockGuard");
+const { saleIsBeforeReset } = require("../utils/stockReset");
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const money = (n) => Math.round((Number(n) || 0) * 100) / 100;
@@ -271,10 +272,12 @@ exports.save = async (req, res) => {
       const sellableChange = n.qty - n.damage; // what the shelf's sellable count moves by
       if (sellableChange < 0) needs.push({ product_id: productId, quantity: -sellableChange });
     }
-    await assertInStock(conn, needs);
+    // A sale from before a stock reset is corrected in the books only; its pieces never move stock.
+    const counted = await saleIsBeforeReset(conn, sale_tracking_id, saleDate);
+    if (!counted) await assertFreeStock(conn, needs);
 
     const stockMoves = [];
-    for (const [productId, n] of [...net.entries()].sort((a, b) => a[0] - b[0])) {
+    for (const [productId, n] of counted ? [] : [...net.entries()].sort((a, b) => a[0] - b[0])) {
       if (!n.qty && !n.damage && !n.loss) continue;
       const [rows] = await conn.query("SELECT stock_id, quantity, Damage_Qty, Loss_Qty FROM stock WHERE product_id = ? AND isActive = 1 ORDER BY stock_id LIMIT 1 FOR UPDATE", [productId]);
       if (!rows.length) throw fail(400, "This product has no stock record. Add the purchase first.");
