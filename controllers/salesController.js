@@ -1,5 +1,6 @@
 const { config } = require("dotenv");
 const pool = require("../config/db");
+const { trackingIdsForRoutes } = require("../utils/routeSales");
 
 const { v4: uuidv4 } = require("uuid");
 const { getISTTimestamp, getISTDate, isTooOld, MAX_BACKDATE_DAYS } = require('../utils/dateUtils');
@@ -3254,6 +3255,13 @@ const idList = (v) =>
     .filter(Number.isFinite);
 const chosenStaff = (b) => idList(b.selectedUsers !== undefined ? b.selectedUsers : b.selectedUser);
 const chosenProducts = (b) => idList(b.selectedProducts !== undefined ? b.selectedProducts : b.selectedProduct);
+// The SQL condition for the chosen routes; nothing when no route is chosen.
+const routeCondition = async (b, fromDate, toDate, column) => {
+  const routeIds = idList(b.selectedRoutes);
+  if (!routeIds.length) return { sql: [], params: [] };
+  const ids = await trackingIdsForRoutes(pool, routeIds, fromDate, toDate);
+  return ids.length ? { sql: [`${column} IN (?)`], params: [ids] } : { sql: ["1 = 0"], params: [] };
+};
 
 // Statistics page: one call returns everything the page shows (totals, comparison with the previous period,
 // day-wise, product-wise, staff-wise, weekday, brand, category and sale-type figures) for the chosen
@@ -3297,6 +3305,9 @@ exports.viewSalesData = async (req, res) => {
       filters.push("s.product_id IN (?)");
       filterParams.push(productIds);
     }
+    const route = await routeCondition(req.body, prevStart, endDate, "s.sale_tracking_Id");
+    filters.push(...route.sql);
+    filterParams.push(...route.params);
     const where = ["s.sale_date BETWEEN ? AND ?", "s.isActive = 1", ...filters].join(" AND ");
     const params = (from, to) => [from, to, ...filterParams];
 
@@ -3434,6 +3445,10 @@ exports.getSalesQtyDetailsForPrint = async (req, res) => {
       params.push(productIds);
     }
 
+    const route = await routeCondition(req.body, startDate, endDate, "sale_tracking_Id");
+    route.sql.forEach((c) => (query += ` AND ${c}`));
+    params.push(...route.params);
+
     query += `
       GROUP BY DATE_FORMAT(sale_date, '%Y-%m-%d')
       ORDER BY saleDate
@@ -3462,6 +3477,7 @@ exports.getProductwiseDetailsForPrint = async (req, res) => {
     }
     const staffIds = chosenStaff(req.body);
     const productIds = chosenProducts(req.body);
+    const route = await routeCondition(req.body, startDate, endDate, "s.sale_tracking_Id");
 
     const [productSold] = await pool.query(
       `SELECT p.product_id, p.product_name, SUM(s.quantity_sold) AS totalQuantitySold
@@ -3471,9 +3487,10 @@ exports.getProductwiseDetailsForPrint = async (req, res) => {
          AND s.isActive = 1
          ${staffIds.length ? "AND s.marketing_staff_id IN (?)" : ""}
          ${productIds.length ? "AND s.product_id IN (?)" : ""}
+         ${route.sql.map((c) => `AND ${c}`).join(" ")}
        GROUP BY p.product_id, p.product_name
        ORDER BY totalQuantitySold DESC`,
-      [startDate, endDate, ...(staffIds.length ? [staffIds] : []), ...(productIds.length ? [productIds] : [])]
+      [startDate, endDate, ...(staffIds.length ? [staffIds] : []), ...(productIds.length ? [productIds] : []), ...route.params]
     );
 
     if (productSold.length === 0) {
@@ -3497,6 +3514,7 @@ exports.getUserwiseDetailsForPrint = async (req, res) => {
     }
     const staffIds = chosenStaff(req.body);
     const productIds = chosenProducts(req.body);
+    const route = await routeCondition(req.body, startDate, endDate, "s.sale_tracking_Id");
 
     const [userWiseSales] = await pool.query(
       `SELECT u.user_id, u.name AS userName, SUM(s.quantity_sold) AS totalQuantitySold
@@ -3506,9 +3524,10 @@ exports.getUserwiseDetailsForPrint = async (req, res) => {
          AND s.isActive = 1
          ${staffIds.length ? "AND s.marketing_staff_id IN (?)" : ""}
          ${productIds.length ? "AND s.product_id IN (?)" : ""}
+         ${route.sql.map((c) => `AND ${c}`).join(" ")}
        GROUP BY u.user_id, u.name
        ORDER BY totalQuantitySold DESC`,
-      [startDate, endDate, ...(staffIds.length ? [staffIds] : []), ...(productIds.length ? [productIds] : [])]
+      [startDate, endDate, ...(staffIds.length ? [staffIds] : []), ...(productIds.length ? [productIds] : []), ...route.params]
     );
 
     if (userWiseSales.length === 0) {
