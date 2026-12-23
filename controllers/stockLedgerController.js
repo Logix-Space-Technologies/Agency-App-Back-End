@@ -106,8 +106,14 @@ const summary = async (fromDate, toDate) => {
             SUM(IF(l.at >= ? AND l.source <> 'opening' AND l.total_change - l.staff_change < 0, l.staff_change - l.total_change, 0)) AS went_out,
             SUM(l.total_change - l.staff_change) AS closing,
             SUM(l.staff_change) AS with_staff
-     FROM stock_ledger l JOIN products p ON p.product_id = l.product_id
-     WHERE l.at < DATE_ADD(?, INTERVAL 1 DAY)
+     FROM (
+       -- The lines one request wrote are netted first: a settlement moves pieces from "with salesperson" to "sold",
+       -- which must not show as stock coming in and going out again.
+       SELECT product_id, MIN(at) AS at, IF(source = 'opening', 'opening', '') AS source,
+              SUM(total_change) AS total_change, SUM(staff_change) AS staff_change
+       FROM stock_ledger WHERE at < DATE_ADD(?, INTERVAL 1 DAY)
+       GROUP BY product_id, COALESCE(request_id, CONCAT('line-', id)), IF(source = 'opening', 'opening', '')
+     ) l JOIN products p ON p.product_id = l.product_id
      GROUP BY l.product_id, p.product_name
      ORDER BY p.product_name`,
     [fromDate, fromDate, fromDate, toDate]
