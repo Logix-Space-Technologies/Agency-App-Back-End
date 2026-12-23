@@ -5,7 +5,9 @@
 const getStockReset = async (db) => {
   try {
     const [[r]] = await db.query(
-      "SELECT DATE_FORMAT(MAX(reset_at), '%Y-%m-%d %H:%i:%s') AS at, DATE_FORMAT(MAX(reset_at), '%Y-%m-%d') AS date FROM stock_reset"
+      `SELECT DATE_FORMAT(reset_at, '%Y-%m-%d %H:%i:%s') AS at, DATE_FORMAT(reset_at, '%Y-%m-%d') AS date,
+              last_sale_id, last_purchase_id, last_return_id
+       FROM stock_reset ORDER BY reset_at DESC LIMIT 1`
     );
     return r && r.at ? r : null;
   } catch (e) {

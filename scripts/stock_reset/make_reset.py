@@ -52,6 +52,8 @@ OPEN = ("COALESCE((SELECT SUM(d.allocated_quantity) FROM daily_stock_allocation 
         " AND d.converted_to_sales = 0 AND d.isActive = 1), 0)")
 NOW_SHOWN = f"s.quantity - {OPEN} - COALESCE(s.Damage_Qty, 0)"
 IST = "DATE_ADD(UTC_TIMESTAMP(), INTERVAL 330 MINUTE)"
+TODAY_MISC = f"isActive = 1 AND DATE(addedDate) = DATE({IST})"
+TODAY_SALES = f"isActive = 1 AND sale_date = DATE({IST})"
 
 
 def build(rows, stamp):
@@ -95,6 +97,12 @@ SELECT u.name AS salesperson, COUNT(*) AS bills, SUM(i.total_amount) AS amount, 
 FROM app_invoices i LEFT JOIN users u ON u.user_id = i.staff_id
 WHERE i.status = 'pending' GROUP BY u.name ORDER BY u.name;
 
+SELECT "G. TODAY'S DAMAGE AND LOSS (all of it will be removed from the damage counts)" AS '';
+SELECT (SELECT COALESCE(SUM(damaged_count), 0) FROM sales WHERE {TODAY_SALES}) AS damaged_in_sales,
+       (SELECT COALESCE(SUM(loss_count), 0) FROM sales WHERE {TODAY_SALES}) AS loss_in_sales,
+       (SELECT COALESCE(SUM(quantity), 0) FROM miscellaneous_damage WHERE {TODAY_MISC}) AS misc_damage,
+       (SELECT COALESCE(SUM(damaged_qty), 0) FROM app_damage_reports WHERE report_date = DATE({IST})) AS phone_reports;
+
 SELECT 'F. SUMMARY' AS '';
 SELECT COUNT(*) AS products, SUM({NOW_SHOWN}) AS stock_now, SUM(COALESCE(m.new_stock, 0)) AS stock_after, SUM(COALESCE(s.Damage_Qty, 0)) AS damaged_kept
 FROM stock s LEFT JOIN stock_reset_map m ON m.stock_id = s.stock_id WHERE s.isActive = 1;
@@ -107,6 +115,8 @@ FROM stock s LEFT JOIN stock_reset_map m ON m.stock_id = s.stock_id WHERE s.isAc
 -- Where the server notes each reset (the app reads it: older bills stop moving stock, older days are not shown).
 CREATE TABLE IF NOT EXISTS stock_reset (
   reset_at DATETIME NOT NULL, product_id INT NOT NULL, stock_count INT NOT NULL, batch VARCHAR(40) NOT NULL,
+  -- Rows up to these ids were already there when the count was taken: the stock screens leave them out of that day.
+  last_sale_id INT NOT NULL DEFAULT 0, last_purchase_id INT NOT NULL DEFAULT 0, last_return_id INT NOT NULL DEFAULT 0,
   PRIMARY KEY (reset_at, product_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
@@ -124,6 +134,17 @@ CREATE TABLE bak_stock_{stamp} AS SELECT * FROM stock;
 CREATE TABLE bak_allocation_{stamp} AS SELECT * FROM daily_stock_allocation;
 CREATE TABLE bak_stock_history_{stamp} AS SELECT * FROM stock_History;
 CREATE TABLE bak_self_allocations_{stamp} AS SELECT * FROM app_self_allocations;
+CREATE TABLE bak_misc_damage_{stamp} AS SELECT * FROM miscellaneous_damage;
+CREATE TABLE bak_app_damage_{stamp} AS SELECT * FROM app_damage_reports;
+-- What today's damage and loss added to the damaged / loss counts of each product.
+CREATE TABLE bak_reset_damage_{stamp} AS
+SELECT s.stock_id, LEAST(COALESCE(s.Damage_Qty, 0), COALESCE(x.damaged, 0)) AS damaged, LEAST(COALESCE(s.Loss_Qty, 0), COALESCE(x.loss, 0)) AS loss
+FROM stock s
+JOIN (SELECT MIN(stock_id) AS stock_id FROM stock WHERE isActive = 1 GROUP BY product_id) f ON f.stock_id = s.stock_id
+JOIN (SELECT product_id, SUM(damaged) AS damaged, SUM(loss) AS loss
+      FROM (SELECT product_id, damaged_count AS damaged, loss_count AS loss FROM sales WHERE {TODAY_SALES}
+            UNION ALL SELECT product_id, quantity, 0 FROM miscellaneous_damage WHERE {TODAY_MISC}) t
+      GROUP BY product_id) x ON x.product_id = s.product_id;
 
 START TRANSACTION;
 SET @now := {IST};
@@ -139,7 +160,13 @@ UPDATE daily_stock_allocation SET isActive = 0 WHERE converted_to_sales = 0 AND 
 UPDATE app_self_allocations r SET r.status = 'cancelled', r.updated_at = @now, r.admin_note = '{mark}'
 WHERE @ok = 1 AND r.status IN ('pending', 'verified')
   AND NOT EXISTS (SELECT 1 FROM app_day_settlements x WHERE x.staff_id = r.staff_id AND x.settle_date = r.alloc_date AND x.invoice_count > 0);
--- 3. New stock. Damaged pieces stay recorded separately, so they are added back into quantity. Not in the list = 0.
+-- 3a. Remove today's damage and loss: the counts, the damage entries and the reports from the phones. Bills are not edited.
+UPDATE stock s JOIN bak_reset_damage_{stamp} x ON x.stock_id = s.stock_id
+SET s.Damage_Qty = COALESCE(s.Damage_Qty, 0) - x.damaged, s.Loss_Qty = COALESCE(s.Loss_Qty, 0) - x.loss
+WHERE @ok = 1;
+UPDATE miscellaneous_damage SET isActive = 0 WHERE @ok = 1 AND {TODAY_MISC};
+DELETE FROM app_damage_reports WHERE @ok = 1 AND report_date = DATE(@now);
+-- 3b. New stock. Older damaged pieces stay recorded separately, so they are added back into quantity. Not in the list = 0.
 UPDATE stock s LEFT JOIN stock_reset_map m ON m.stock_id = s.stock_id
 SET s.quantity = COALESCE(m.new_stock, 0) + COALESCE(s.Damage_Qty, 0)
 WHERE s.isActive = 1 AND @ok = 1;
@@ -150,8 +177,10 @@ SELECT b.stock_id, s.quantity - b.old_quantity, 'correction', DATE(@now), 0,
 FROM stock_before_tmp b JOIN stock s ON s.stock_id = b.stock_id
 WHERE s.quantity <> b.old_quantity AND @ok = 1;
 -- 5. Note the time of the reset and the counted stock.
-INSERT INTO stock_reset (reset_at, product_id, stock_count, batch)
-SELECT @now, s.product_id, SUM(COALESCE(m.new_stock, 0)), '{mark}'
+INSERT INTO stock_reset (reset_at, product_id, stock_count, batch, last_sale_id, last_purchase_id, last_return_id)
+SELECT @now, s.product_id, SUM(COALESCE(m.new_stock, 0)), '{mark}',
+       (SELECT COALESCE(MAX(sale_id), 0) FROM sales), (SELECT COALESCE(MAX(id), 0) FROM purchase),
+       (SELECT COALESCE(MAX(direct_sale_return_id), 0) FROM direct_sale_return)
 FROM stock s LEFT JOIN stock_reset_map m ON m.stock_id = s.stock_id
 WHERE s.isActive = 1 AND @ok = 1 GROUP BY s.product_id;
 
@@ -182,6 +211,15 @@ WHERE b.isActive = 1 AND b.converted_to_sales = 0 AND d.isActive = 0;
 UPDATE app_self_allocations r JOIN bak_self_allocations_{stamp} b ON b.request_id = r.request_id
 SET r.status = b.status, r.updated_at = b.updated_at, r.admin_note = b.admin_note
 WHERE r.admin_note = '{mark}';
+
+-- Today's damage and loss go back too.
+UPDATE stock s JOIN bak_reset_damage_{stamp} x ON x.stock_id = s.stock_id
+SET s.Damage_Qty = s.Damage_Qty + x.damaged, s.Loss_Qty = s.Loss_Qty + x.loss
+WHERE EXISTS (SELECT 1 FROM stock_reset WHERE batch = '{mark}');
+UPDATE miscellaneous_damage d JOIN bak_misc_damage_{stamp} b ON b.id = d.id
+SET d.isActive = 1 WHERE b.isActive = 1 AND d.isActive = 0;
+INSERT IGNORE INTO app_damage_reports SELECT * FROM bak_app_damage_{stamp}
+WHERE report_date = (SELECT DATE(MAX(reset_at)) FROM stock_reset WHERE batch = '{mark}');
 
 DELETE FROM stock_History WHERE ReferenceInvoiceOrSale = '{mark}';
 DELETE FROM stock_reset WHERE batch = '{mark}';

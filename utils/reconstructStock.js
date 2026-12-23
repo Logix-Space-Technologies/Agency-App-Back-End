@@ -134,8 +134,13 @@ async function getCurrentStockMap(pool, product_id) {
 // off-by-one-day bug found during verification. Formatting on the SQL side
 // avoids any JS Date/timezone conversion entirely, regardless of what
 // timezone the Node process happens to run under.
-async function getDailyChangesMap(pool, product_id, fromDate, uptoDate) {
+async function getDailyChangesMap(pool, product_id, fromDate, uptoDate, reset) {
   const { clause: productFilter, params: productParams } = buildProductFilter(product_id);
+  // On the day of a stock reset, only what was entered after the count belongs to the day: the rest is inside the count.
+  const resetDay = reset ? reset.date : "1000-01-01";
+  const lastSale = reset ? reset.last_sale_id : 0;
+  const lastPurchase = reset ? reset.last_purchase_id : 0;
+  const lastReturn = reset ? reset.last_return_id : 0;
 
   // replacement_provided purchases are excluded here (not just is_damaged
   // ones): a supplier replacement only moves Damage_Qty (handled via
@@ -145,9 +150,9 @@ async function getDailyChangesMap(pool, product_id, fromDate, uptoDate) {
     `SELECT product_id, DATE_FORMAT(purchase_date, '%Y-%m-%d') AS date, SUM(quantity) AS qty
      FROM purchase
      WHERE isActive = 1 AND is_damaged = 0 AND replacement_provided = 0
-       AND purchase_date BETWEEN ? AND ? ${productFilter}
+       AND purchase_date BETWEEN ? AND ? AND NOT (purchase_date = ? AND id <= ?) ${productFilter}
      GROUP BY product_id, purchase_date`,
-    [fromDate, uptoDate, ...productParams]
+    [fromDate, uptoDate, resetDay, lastPurchase, ...productParams]
   );
 
   // Informational only (net zero on usable stock: adds equally to quantity
@@ -155,9 +160,9 @@ async function getDailyChangesMap(pool, product_id, fromDate, uptoDate) {
   const [damagedPurchaseRows] = await pool.query(
     `SELECT product_id, DATE_FORMAT(purchase_date, '%Y-%m-%d') AS date, SUM(quantity) AS qty
      FROM purchase
-     WHERE isActive = 1 AND is_damaged = 1 AND purchase_date BETWEEN ? AND ? ${productFilter}
+     WHERE isActive = 1 AND is_damaged = 1 AND purchase_date BETWEEN ? AND ? AND NOT (purchase_date = ? AND id <= ?) ${productFilter}
      GROUP BY product_id, purchase_date`,
-    [fromDate, uptoDate, ...productParams]
+    [fromDate, uptoDate, resetDay, lastPurchase, ...productParams]
   );
 
   // Reduces Damage_Qty only (no change to raw quantity), so it's a net
@@ -165,9 +170,9 @@ async function getDailyChangesMap(pool, product_id, fromDate, uptoDate) {
   const [replacementPurchaseRows] = await pool.query(
     `SELECT product_id, DATE_FORMAT(purchase_date, '%Y-%m-%d') AS date, SUM(quantity) AS qty
      FROM purchase
-     WHERE isActive = 1 AND replacement_provided = 1 AND purchase_date BETWEEN ? AND ? ${productFilter}
+     WHERE isActive = 1 AND replacement_provided = 1 AND purchase_date BETWEEN ? AND ? AND NOT (purchase_date = ? AND id <= ?) ${productFilter}
      GROUP BY product_id, purchase_date`,
-    [fromDate, uptoDate, ...productParams]
+    [fromDate, uptoDate, resetDay, lastPurchase, ...productParams]
   );
 
   // quantity_sold/damaged_count do NOT mean the same thing across every sale
@@ -201,9 +206,9 @@ async function getDailyChangesMap(pool, product_id, fromDate, uptoDate) {
             SUM(loss_count) AS loss_qty,
             SUM(CASE WHEN sale_type IN ('direct', 'wholesale', 'home_marketing') THEN damaged_count ELSE 0 END) AS gross_sale_damage_overlap
      FROM sales
-     WHERE isActive = 1 AND sale_date BETWEEN ? AND ? ${productFilter}
+     WHERE isActive = 1 AND sale_date BETWEEN ? AND ? AND NOT (sale_date = ? AND sale_id <= ?) ${productFilter}
      GROUP BY product_id, sale_date`,
-    [fromDate, uptoDate, ...productParams]
+    [fromDate, uptoDate, resetDay, lastSale, ...productParams]
   );
 
   const [miscRows] = await pool.query(
@@ -225,9 +230,9 @@ async function getDailyChangesMap(pool, product_id, fromDate, uptoDate) {
             SUM(damaged_refund_quantity) AS damaged_refund_qty,
             SUM(damaged_replacement_quantity) AS damaged_replacement_qty
      FROM direct_sale_return
-     WHERE DATE(date) BETWEEN ? AND ? ${productFilter}
+     WHERE DATE(date) BETWEEN ? AND ? AND NOT (DATE(date) = ? AND direct_sale_return_id <= ?) ${productFilter}
      GROUP BY product_id, DATE_FORMAT(date, '%Y-%m-%d')`,
-    [fromDate, uptoDate, ...productParams]
+    [fromDate, uptoDate, resetDay, lastReturn, ...productParams]
   );
 
   // See the top-of-file comment on outstanding_allocated: only allocations
@@ -368,7 +373,7 @@ async function reconstructDailyStock(pool, product_id, fromDate, toDate, todayOv
   if (reset && fromDate < reset.date) fromDate = reset.date;
 
   const stockMap = await getCurrentStockMap(pool, product_id);
-  const changesMap = await getDailyChangesMap(pool, product_id, fromDate, today);
+  const changesMap = await getDailyChangesMap(pool, product_id, fromDate, today, reset);
 
   const data = [];
   for (const pid of Object.keys(stockMap)) {
