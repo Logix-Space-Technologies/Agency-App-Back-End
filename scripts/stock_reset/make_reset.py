@@ -127,6 +127,8 @@ CREATE TABLE bak_self_allocations_{stamp} AS SELECT * FROM app_self_allocations;
 
 START TRANSACTION;
 SET @now := {IST};
+-- How the Stock Ledger labels these lines.
+SET @app_request := UUID(), @app_action := 'Stock reset to counted list', @app_user := NULL, @app_ref := '{mark}';
 
 DROP TEMPORARY TABLE IF EXISTS stock_before_tmp;
 CREATE TEMPORARY TABLE stock_before_tmp AS SELECT stock_id, quantity AS old_quantity FROM stock WHERE isActive = 1;
@@ -160,6 +162,7 @@ SELECT COUNT(*) AS products,
        (SELECT COUNT(*) FROM daily_stock_allocation WHERE converted_to_sales = 0 AND isActive = 1) AS open_allocations,
        @now AS reset_time
 FROM stock s LEFT JOIN stock_reset_map m ON m.stock_id = s.stock_id WHERE s.isActive = 1;
+SET @app_request := NULL, @app_action := NULL, @app_ref := NULL;
 SELECT IF(@ok, 'If wrong_products and open_allocations are 0, type:  COMMIT;   otherwise type:  ROLLBACK;', 'STOPPED - type:  ROLLBACK;') AS next_step;
 """
 
@@ -167,6 +170,7 @@ SELECT IF(@ok, 'If wrong_products and open_allocations are 0, type:  COMMIT;   o
 -- Run inside the mysql prompt:  source <this file>;   then COMMIT;
 -- Sales and purchases made after the reset are kept: only the reset's own difference is taken back.
 START TRANSACTION;
+SET @app_request := UUID(), @app_action := 'Stock reset undone', @app_user := NULL, @app_ref := '{mark}';
 
 UPDATE stock s JOIN stock_History h ON h.stock_Id = s.stock_id AND h.ReferenceInvoiceOrSale = '{mark}'
 SET s.quantity = s.quantity - h.Qty;
@@ -182,6 +186,7 @@ WHERE r.admin_note = '{mark}';
 DELETE FROM stock_History WHERE ReferenceInvoiceOrSale = '{mark}';
 DELETE FROM stock_reset WHERE batch = '{mark}';
 
+SET @app_request := NULL, @app_action := NULL, @app_ref := NULL;
 SELECT 'Type COMMIT; to keep the old stock back, or ROLLBACK;' AS next_step;
 """
     return {"1_check.sql": check, "2_apply.sql": apply, "3_undo.sql": undo}

@@ -26,12 +26,14 @@ const backdatedEntriesRoutes = require("./routes/backdatedEntriesRoutes");
 const appMobileRoutes = require("./routes/appMobileRoutes");
 const appAdminRoutes = require("./routes/appAdminRoutes");
 const { startAppLogCleanup } = require("./utils/appLog");
+const { requestContext } = require("./utils/requestContext");
 
 
 
 const app = express();
 app.use(cors());
 app.use(bodyParser.json());
+app.use(requestContext);
 
 
 app.use('/api/brands', brandRoutes);

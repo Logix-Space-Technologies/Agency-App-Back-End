@@ -29,4 +29,4 @@ pool.on('error', (err) => {
   console.error('Unexpected MySQL pool error:', err);
 });
 
-module.exports = pool.promise();
+module.exports = require('../utils/requestContext').tagConnections(pool.promise());
