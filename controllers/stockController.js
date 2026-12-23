@@ -126,7 +126,7 @@ LEFT JOIN (
         SUM(CASE WHEN sale_date = ?
                  THEN loss_count ELSE 0 END) AS today_loss_qty
     FROM sales
-    WHERE isActive = 1
+    WHERE isActive = 1 AND NOT (sale_date = ? AND sale_id <= ?) /* made before a stock reset that day */
     GROUP BY product_id
 ) sa
     ON sa.product_id = s.product_id
@@ -173,7 +173,8 @@ ORDER BY current_stock DESC;
         // own date, which silently disagrees with "today" in IST for part of
         // the day whenever the server isn't itself running in IST.
         const today = getISTDate();
-        const [stocks] = await pool.query(query, [today, today, today]);
+        const reset = await getStockReset(pool);
+        const [stocks] = await pool.query(query, [today, today, reset ? reset.date : "1000-01-01", reset ? reset.last_sale_id : 0, today]);
         
         // Calculate total stock (stock + allocated)
         const stocksWithTotal = stocks.map(stock => ({
