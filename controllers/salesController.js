@@ -602,6 +602,7 @@ exports.fecthAllCreditReportCustomers = async (req, res) => {
       `
     SELECT 
     fs.id, 
+    fs.invoiceNumber,
     s.sale_type, 
     CASE 
         WHEN s.sale_type = 'marketing' THEN u.name 
@@ -1077,6 +1078,7 @@ ${dateFilter}
       `
     SELECT 
     fs.id, 
+    fs.invoiceNumber,
     s.sale_type, 
     CASE 
         WHEN s.sale_type = 'marketing' THEN u.name 
