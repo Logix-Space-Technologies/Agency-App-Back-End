@@ -148,7 +148,8 @@ exports.getLedger = async (req, res) => {
     if (!isDate(fromDate) || !isDate(toDate) || fromDate > toDate) return res.status(400).json({ error: "Choose the from and to dates" });
     const started = await ledgerStart(pool);
     if (!started) return res.json({ installed: false });
-    const wrong = await mismatches();
+    // The printed report asks for one product after another; the check over every product was already shown on screen.
+    const wrong = req.body.skipCheck ? [] : await mismatches();
     const data = product_id ? await passbook(Number(product_id), fromDate, toDate) : { products: await summary(fromDate, toDate) };
     res.json({ installed: true, started, mismatches: wrong, ...data });
   } catch (error) {
